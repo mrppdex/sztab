@@ -580,5 +580,46 @@ describe('Cloud Sync API protocol', () => {
     expect(loaded[0].distanceKm).toBe(10);
     expect(loaded[0].compliance).toBe(96);
     expect(loaded[0].steps?.[0]?.targetPace).toBe('4:30/km');
+
+    // Verify object hr/pace/target and nested reps blocks never render [object Object]
+    const objFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        events: [
+          {
+            id: 99,
+            start_date_local: '2026-12-08T12:30:00',
+            category: 'WORKOUT',
+            type: 'Run',
+            name: 'RC W7 Tue Easy + strides (capped)',
+            target: { start: 72, end: 86, units: '%lthr' },
+            workout_doc: {
+              distance: 9900,
+              duration: 3360,
+              steps: [
+                { duration: 2700, warmup: true, hr: { start: 72, end: 86, units: '%lthr' } },
+                {
+                  reps: 6,
+                  steps: [
+                    { text: 'Stride', duration: 20, pace: { start: 210, end: 225, units: 'secs/km' } },
+                    { text: 'Easy jog', duration: 60, hr: { start: 65, end: 78, units: '%lthr' } },
+                  ],
+                },
+                { duration: 180, cooldown: true, hr: { start: 68, end: 80, units: '%lthr' } },
+              ],
+            },
+          },
+        ],
+        activities: [],
+      }),
+    });
+    const objLoaded = await loadIntervalsPlannedEvents({}, objFetch as unknown as typeof fetch);
+    expect(objLoaded).toHaveLength(1);
+    expect(objLoaded[0].target).toBe('72–86% LTHR');
+    expect(objLoaded[0].steps?.[0]?.label).toBe('Warmup');
+    expect(objLoaded[0].steps?.[0]?.targetHrZone).toBe('72–86% LTHR');
+    expect(objLoaded[0].steps?.[1]?.label).toContain('6× (20s Stride @ 3:30–3:45/km');
+    expect(JSON.stringify(objLoaded)).not.toContain('[object Object]');
   });
 });

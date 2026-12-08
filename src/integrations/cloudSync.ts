@@ -1413,6 +1413,151 @@ export async function pullSztabFromCloud(
 
 const PLANNED_CATEGORIES = new Set(['WORKOUT', 'RACE_A', 'RACE_B', 'RACE_C', 'TARGET']);
 
+function formatIntervalsPaceSec(secPerKm: number): string {
+  const safe = Math.max(60, Math.min(1800, Math.round(secPerKm)));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatRawIntervalsTarget(
+  raw: unknown,
+  kind: 'pace' | 'hr' | 'power' | 'generic' = 'generic',
+): string | undefined {
+  if (raw == null) return undefined;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : undefined;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+
+  const obj = raw as Record<string, unknown>;
+  const unitsRaw = typeof obj.units === 'string' ? obj.units.trim() : '';
+  const u = unitsRaw.toLowerCase();
+  const loNum =
+    typeof obj.start === 'number' && Number.isFinite(obj.start)
+      ? obj.start
+      : typeof obj.value === 'number' && Number.isFinite(obj.value)
+        ? obj.value
+        : null;
+  const hiNum =
+    typeof obj.end === 'number' && Number.isFinite(obj.end)
+      ? obj.end
+      : typeof obj.value === 'number' && Number.isFinite(obj.value)
+        ? obj.value
+        : null;
+  if (loNum == null && hiNum == null) return undefined;
+  const lo = loNum ?? hiNum!;
+  const hi = hiNum ?? loNum!;
+  const same = Math.abs(lo - hi) < 1e-6;
+
+  if (kind === 'pace' || u.includes('pace') || u.includes('secs/km') || u === 's/km' || u === 'm/s') {
+    if (u === 'pace_zone' || u === 'zone') {
+      return same ? `Pace Z${Math.round(lo)}` : `Pace Z${Math.round(Math.min(lo, hi))}–Z${Math.round(Math.max(lo, hi))}`;
+    }
+    if (u === '%pace') {
+      return same ? `${Math.round(lo)}% Pace` : `${Math.round(Math.min(lo, hi))}–${Math.round(Math.max(lo, hi))}% Pace`;
+    }
+    if (u === 'm/s') {
+      const fastSec = 1000 / Math.max(0.5, Math.max(lo, hi));
+      const slowSec = 1000 / Math.max(0.5, Math.min(lo, hi));
+      return same ? `${formatIntervalsPaceSec(fastSec)}/km` : `${formatIntervalsPaceSec(fastSec)}–${formatIntervalsPaceSec(slowSec)}/km`;
+    }
+    const a = Math.min(lo, hi);
+    const b = Math.max(lo, hi);
+    return same ? `${formatIntervalsPaceSec(a)}/km` : `${formatIntervalsPaceSec(a)}–${formatIntervalsPaceSec(b)}/km`;
+  }
+
+  if (kind === 'hr' || u.includes('lthr') || u.includes('bpm') || u.includes('hr')) {
+    if (u === 'hr_zone' || u === 'zone') {
+      return same ? `HR Z${Math.round(lo)}` : `HR Z${Math.round(Math.min(lo, hi))}–Z${Math.round(Math.max(lo, hi))}`;
+    }
+    if (u === '%lthr') {
+      return same ? `${Math.round(lo)}% LTHR` : `${Math.round(Math.min(lo, hi))}–${Math.round(Math.max(lo, hi))}% LTHR`;
+    }
+    if (u === 'bpm') {
+      return same ? `${Math.round(lo)} bpm` : `${Math.round(Math.min(lo, hi))}–${Math.round(Math.max(lo, hi))} bpm`;
+    }
+    return same
+      ? `${Math.round(lo)}${unitsRaw ? ` ${unitsRaw}` : '% LTHR'}`
+      : `${Math.round(Math.min(lo, hi))}–${Math.round(Math.max(lo, hi))}${unitsRaw ? ` ${unitsRaw}` : '% LTHR'}`;
+  }
+
+  const suffix = unitsRaw ? ` ${unitsRaw}` : '';
+  return same
+    ? `${Math.round(lo)}${suffix}`
+    : `${Math.round(Math.min(lo, hi))}–${Math.round(Math.max(lo, hi))}${suffix}`;
+}
+
+function normalizeRawSteps(rawSteps: unknown): NonNullable<IntervalsPlannedEvent['steps']> {
+  if (!Array.isArray(rawSteps)) return [];
+  const out: NonNullable<IntervalsPlannedEvent['steps']> = [];
+
+  for (const raw of rawSteps.slice(0, 16)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const st = raw as Record<string, unknown>;
+
+    if (Array.isArray(st.steps) && st.steps.length > 0) {
+      const reps = Math.max(1, Math.round(Number(st.reps) || 1));
+      const children = normalizeRawSteps(st.steps);
+      const totalSec = children.reduce((sum, c) => sum + (c.durationSec ?? 0), 0) * reps;
+      const totalM = children.reduce((sum, c) => sum + (c.distanceM ?? 0), 0) * reps;
+      const childSummary = children
+        .map((c) => {
+          const dur = c.durationSec
+            ? c.durationSec < 60
+              ? `${c.durationSec}s`
+              : `${Math.round(c.durationSec / 60)}m`
+            : c.distanceM
+              ? `${c.distanceM}m`
+              : '';
+          const tgt = c.targetPace || c.targetHrZone;
+          return `${dur ? `${dur} ` : ''}${c.label}${tgt ? ` @ ${tgt}` : ''}`;
+        })
+        .join(' + ');
+      out.push({
+        label: reps > 1 ? `${reps}× (${childSummary})` : childSummary || 'Interval Set',
+        durationSec: totalSec > 0 ? totalSec : undefined,
+        distanceM: totalM > 0 ? totalM : undefined,
+        targetPace: children.find((c) => Boolean(c.targetPace))?.targetPace,
+        targetHrZone: children.find((c) => Boolean(c.targetHrZone))?.targetHrZone,
+      });
+      continue;
+    }
+
+    const rawLabel = st.text || st.name || st.description;
+    const label =
+      typeof rawLabel === 'string' && rawLabel.trim()
+        ? rawLabel.trim()
+        : st.warmup
+          ? 'Warmup'
+          : st.cooldown
+            ? 'Cooldown'
+            : st.recovery || st.rest
+              ? 'Recovery'
+              : 'Run';
+
+    out.push({
+      label,
+      durationSec:
+        typeof st.duration === 'number' && Number.isFinite(st.duration)
+          ? Math.round(st.duration)
+          : undefined,
+      distanceM:
+        typeof st.distance === 'number' && Number.isFinite(st.distance)
+          ? Math.round(st.distance)
+          : undefined,
+      targetPace: formatRawIntervalsTarget(st.pace, 'pace'),
+      targetHrZone:
+        formatRawIntervalsTarget(st.hr, 'hr') ||
+        formatRawIntervalsTarget(st.power, 'power') ||
+        formatRawIntervalsTarget(st.target, 'generic'),
+    });
+  }
+  return out;
+}
+
 function normalizeRawIntervalsEvents(
   rawEvents: any[],
   complianceByActivityId: Record<string, number> = {},
@@ -1438,21 +1583,14 @@ function normalizeRawIntervalsEvents(
         ? Math.round(rawComp)
         : null;
 
-    const steps = Array.isArray(doc?.steps)
-      ? doc.steps.slice(0, 16).map((st: any) => ({
-          label: String(st?.text || st?.name || st?.description || 'Step').trim(),
-          durationSec:
-            typeof st?.duration === 'number' && Number.isFinite(st.duration)
-              ? Math.round(st.duration)
-              : undefined,
-          distanceM:
-            typeof st?.distance === 'number' && Number.isFinite(st.distance)
-              ? Math.round(st.distance)
-              : undefined,
-          targetPace: st?.pace ? String(st.pace) : undefined,
-          targetHrZone: st?.hr ? String(st.hr) : undefined,
-        }))
-      : undefined;
+    const steps = Array.isArray(doc?.steps) ? normalizeRawSteps(doc.steps) : undefined;
+    const stepTarget = steps?.find((s) => Boolean(s.targetPace || s.targetHrZone));
+    const formattedEventTarget = formatRawIntervalsTarget(ev.target, 'generic');
+    const target =
+      [stepTarget?.targetPace, stepTarget?.targetHrZone].filter(Boolean).join(' · ') ||
+      (formattedEventTarget && !/^(HR|PACE|POWER)$/i.test(formattedEventTarget)
+        ? formattedEventTarget
+        : null);
 
     out.push({
       id: String(ev.id ?? `${date}-${ev.name || cat}`),
@@ -1469,7 +1607,7 @@ function normalizeRawIntervalsEvents(
           : null,
       durationMin:
         Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec / 60) : null,
-      target: ev.target ? String(ev.target) : null,
+      target,
       compliance,
       steps,
     });
