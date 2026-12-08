@@ -79,6 +79,11 @@ async function tryImportModule(urls: string[]): Promise<any | null> {
   return null;
 }
 
+function getNodeCwd(): string | null {
+  const proc = (globalThis as { process?: { cwd?: () => string } }).process;
+  return typeof proc?.cwd === 'function' ? proc.cwd() : null;
+}
+
 async function loadFieldworkOrchestrator(): Promise<{
   proposeFieldworkMicrocycle: (
     directive?: Record<string, unknown>,
@@ -87,14 +92,15 @@ async function loadFieldworkOrchestrator(): Promise<{
   ) => Promise<any>;
 } | null> {
   const isBrowser = typeof window !== 'undefined';
+  const cwd = !isBrowser ? getNodeCwd() : null;
   const urls = isBrowser
     ? ['/strength/coach/orchestrator.mjs', '../strength/coach/orchestrator.mjs']
     : [
         new URL('../../../strength/coach/orchestrator.mjs', import.meta.url).href,
-        ...(typeof process !== 'undefined' && process.cwd
+        ...(cwd
           ? [
-              `file://${process.cwd()}/../strength/coach/orchestrator.mjs`,
-              `file://${process.cwd()}/strength/coach/orchestrator.mjs`,
+              `file://${cwd}/../strength/coach/orchestrator.mjs`,
+              `file://${cwd}/strength/coach/orchestrator.mjs`,
             ]
           : []),
       ];
@@ -106,14 +112,15 @@ async function loadFieldworkEngine(): Promise<{
   getExerciseCatalog: () => FieldworkLibraryEntry[];
 } | null> {
   const isBrowser = typeof window !== 'undefined';
+  const cwd = !isBrowser ? getNodeCwd() : null;
   const urls = isBrowser
     ? ['/strength/engine.mjs', '../strength/engine.mjs']
     : [
         new URL('../../../strength/engine.mjs', import.meta.url).href,
-        ...(typeof process !== 'undefined' && process.cwd
+        ...(cwd
           ? [
-              `file://${process.cwd()}/../strength/engine.mjs`,
-              `file://${process.cwd()}/strength/engine.mjs`,
+              `file://${cwd}/../strength/engine.mjs`,
+              `file://${cwd}/strength/engine.mjs`,
             ]
           : []),
       ];
