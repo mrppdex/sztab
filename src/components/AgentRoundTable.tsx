@@ -214,21 +214,61 @@ export function AgentRoundTable({
       </section>
 
       {/* Negotiation Trace + Staged Diff */}
+      {isNegotiating && (
+        <div
+          role="status"
+          className="sztab-card p-5 border-sky-500/40 bg-sky-500/8 flex items-center gap-3"
+        >
+          <RefreshCw className="h-5 w-5 text-sky-500 animate-spin shrink-0" aria-hidden="true" />
+          <div>
+            <div className="text-sm font-bold text-[var(--text-primary)]">
+              Head-Coach Director Orchestrating Plan…
+            </div>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Negotiating sport caps, Lunch (45–60m) / Evening (18:00+) / Irish Bank Holiday windows, and physiological guardrails.
+            </p>
+          </div>
+        </div>
+      )}
+
       {stagedProposal ? (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
           {/* Live Visual Negotiation Trace */}
           <section className="sztab-card p-5 space-y-4" aria-labelledby="trace-heading">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3
                 id="trace-heading"
                 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
               >
                 Negotiation Trace ({stagedProposal.negotiationTrace.length} turns)
               </h3>
-              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
-                mode: {stagedProposal.modeUsed}
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {stagedProposal.aiUsed ? (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono-num text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    AI Orchestrated · {stagedProposal.aiModelUsed ?? stagedProposal.modeUsed}
+                    {stagedProposal.aiLatencyMs
+                      ? ` · ${(stagedProposal.aiLatencyMs / 1000).toFixed(1)}s`
+                      : ''}
+                  </span>
+                ) : stagedProposal.aiFallbackReason ? (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono-num text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                    Deterministic Fallback
+                  </span>
+                ) : (
+                  <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+                    mode: {stagedProposal.modeUsed} (offline rules)
+                  </span>
+                )}
+              </div>
             </div>
+
+            {stagedProposal.aiFallbackReason && !stagedProposal.aiUsed && (
+              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200">
+                <strong>AI fallback notice:</strong> {stagedProposal.aiFallbackReason}
+              </div>
+            )}
 
             <p className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 text-xs text-[var(--text-primary)]">
               {stagedProposal.summary}

@@ -13,7 +13,7 @@ export type FieldworkSubFocus =
   | 'hybrid_power'
   | 'mobility_prehab';
 
-export type TimeSlot = 'am' | 'pm' | 'evening';
+export type TimeSlot = 'lunch' | 'evening' | 'anytime';
 
 export type PhysiologicalSystem =
   | 'aerobic_cardio'
@@ -72,9 +72,11 @@ export interface SportDirective {
 
 export interface DayAvailability {
   date: string; // YYYY-MM-DD
-  am: boolean;
-  pm: boolean;
-  evening: boolean;
+  lunch: boolean; // Mon-Fri 45-60m window (12:00-13:30)
+  evening: boolean; // Mon-Fri after 18:00
+  anytime: boolean; // Sat/Sun & Irish Bank Holidays (flexible all day)
+  isIrishBankHoliday?: boolean;
+  holidayName?: string;
   maxHours: number;
 }
 
@@ -236,6 +238,10 @@ export interface OrchestrationProposal {
   summary: string;
   generatedAt: string;
   modeUsed: AiProviderMode;
+  aiUsed: boolean;
+  aiModelUsed?: string;
+  aiLatencyMs?: number;
+  aiFallbackReason?: string;
 }
 
 export interface SztabPersistedState {
@@ -252,5 +258,6 @@ export interface SztabPersistedState {
     gemini?: string;
     gcalClientId?: string;
     intervalsApiKey?: string;
+    intervalsAthleteId?: string;
   };
 }

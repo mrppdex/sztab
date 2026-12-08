@@ -332,6 +332,8 @@ export default function App() {
             <CommandDeck
               config={store.config}
               localApiKeys={store.localApiKeys}
+              cloudSignedIn={store.cloudStatus.signedIn}
+              cloudSecretsLoaded={store.cloudSecretsLoaded}
               isNegotiating={store.isOrchestrating}
               onUpdateSportDirective={(sport, patch) =>
                 store.updateSportDirective(sport, patch)
@@ -359,6 +361,8 @@ export default function App() {
                   if (val !== undefined) store.setLocalApiKey(k, val);
                 });
               }}
+              onRefreshCloudSecrets={() => store.refreshCloudSecrets()}
+              onSaveCloudSecrets={() => store.saveSecretsToCloud()}
               onRunRoundTable={handleRunRoundTable}
             />
           </div>

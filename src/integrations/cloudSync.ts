@@ -5,13 +5,16 @@ import {
   logout,
   onAuthChange,
 } from '@netlify/identity';
+import { getIrishBankHoliday, isWeekendIso } from '../engine/irishHolidays.ts';
 import { addDaysIso } from '../engine/loadForecast.ts';
 import type {
   CloudSyncStatus,
   DailyLoadPoint,
+  DayAvailability,
   OrchestrationConfig,
   SztabPersistedState,
   SztabSession,
+  TimeSlot,
 } from '../types/sztab.ts';
 
 export const SZTAB_STORAGE_KEY = 'sztab_state_v1';
@@ -29,14 +32,26 @@ export function getMondayIso(refDate = new Date()): string {
   return d.toISOString().slice(0, 10);
 }
 
+export function createDefaultAvailability(weekStartIso = getMondayIso()): DayAvailability[] {
+  return Array.from({ length: 7 }, (_, i) => {
+    const date = addDaysIso(weekStartIso, i);
+    const holiday = getIrishBankHoliday(date);
+    const weekend = isWeekendIso(date);
+    const isFlexibleDay = weekend || Boolean(holiday);
+    return {
+      date,
+      lunch: !isFlexibleDay,
+      evening: !isFlexibleDay,
+      anytime: isFlexibleDay,
+      isIrishBankHoliday: Boolean(holiday),
+      holidayName: holiday?.name,
+      maxHours: isFlexibleDay ? 3.0 : 2.0,
+    };
+  });
+}
+
 export function createDefaultConfig(weekStartIso = getMondayIso()): OrchestrationConfig {
-  const availability = Array.from({ length: 7 }, (_, i) => ({
-    date: addDaysIso(weekStartIso, i),
-    am: true,
-    pm: i >= 5 || i === 1 || i === 3,
-    evening: i < 5,
-    maxHours: i >= 5 ? 2.5 : 1.75,
-  }));
+  const availability = createDefaultAvailability(weekStartIso);
 
   return {
     weekStartIso,
@@ -145,8 +160,8 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       id: `sz-run-${addDaysIso(weekStartIso, 1)}-threshold`,
       sport: 'biegatak',
       date: addDaysIso(weekStartIso, 1),
-      slot: 'am',
-      startTime: '06:45',
+      slot: 'lunch',
+      startTime: '12:30',
       durationMin: 55,
       title: 'Threshold Cruise 20m',
       subtitle: 'BiegaTak · VDOT Guardrailed',
@@ -160,7 +175,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
         cns_metabolic: 38,
         totalTss: 78,
       },
-      rationale: 'Primary peak Tuesday lactate threshold stimulus on fresh legs.',
+      rationale: 'Primary peak Tuesday lunch lactate threshold stimulus (55m fits 45–60m window).',
       priorityTier: 'primary_peak',
       deepLink: '../biegatak/dist/index.html',
       intervalsSteps: [
@@ -174,8 +189,8 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       id: `sz-fw-${addDaysIso(weekStartIso, 1)}-strength_lower`,
       sport: 'fieldwork',
       date: addDaysIso(weekStartIso, 1),
-      slot: 'pm',
-      startTime: '17:30',
+      slot: 'evening',
+      startTime: '18:30',
       durationMin: 45,
       title: 'Runner Power & Single-Leg Stability',
       subtitle: 'Fieldwork · running support',
@@ -189,7 +204,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
         cns_metabolic: 24,
         totalTss: 48,
       },
-      rationale: 'Stacked on Tuesday PM after AM quality run so legs get 48h+ before Thursday.',
+      rationale: 'Stacked on Tuesday evening (after 6pm) following lunch quality run so legs get 48h+ before Thursday.',
       priorityTier: 'secondary_build',
       deepLink: '../strength/',
       exercises: ['Trap Bar Deadlift 3x5', 'Bulgarian Split Squat 3x6', 'Soleus Calf Raise 3x12'],
@@ -199,8 +214,8 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       id: `sz-run-${addDaysIso(weekStartIso, 3)}-intervals`,
       sport: 'biegatak',
       date: addDaysIso(weekStartIso, 3),
-      slot: 'am',
-      startTime: '06:45',
+      slot: 'lunch',
+      startTime: '12:30',
       durationMin: 50,
       title: 'VO2max 5x3m Intervals',
       subtitle: 'BiegaTak · VDOT Guardrailed',
@@ -214,7 +229,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
         cns_metabolic: 42,
         totalTss: 74,
       },
-      rationale: 'Mid-week aerobic power touchpoint spaced 48h from threshold.',
+      rationale: 'Mid-week lunch aerobic power touchpoint spaced 48h from threshold.',
       priorityTier: 'primary_peak',
       deepLink: '../biegatak/dist/index.html',
       syncStatus: 'synced',
@@ -223,9 +238,9 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       id: `sz-fw-${addDaysIso(weekStartIso, 4)}-strength_upper`,
       sport: 'fieldwork',
       date: addDaysIso(weekStartIso, 4),
-      slot: 'pm',
-      startTime: '17:00',
-      durationMin: 40,
+      slot: 'evening',
+      startTime: '18:30',
+      durationMin: 45,
       title: 'Upper Body + Core + Hip Mobility',
       subtitle: 'Fieldwork · running support',
       category: 'strength_upper',
@@ -238,7 +253,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
         cns_metabolic: 16,
         totalTss: 36,
       },
-      rationale: 'Upper-body and trunk stability while preserving leg freshness for Sunday long run.',
+      rationale: 'Friday evening upper-body and trunk stability while preserving leg freshness for Sunday long run.',
       priorityTier: 'secondary_build',
       deepLink: '../strength/',
       exercises: ['Pull-ups 4x6', 'Overhead Press 3x8', 'Pallof Press 3x12'],
@@ -248,8 +263,8 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       id: `sz-run-${addDaysIso(weekStartIso, 6)}-long_run`,
       sport: 'biegatak',
       date: addDaysIso(weekStartIso, 6),
-      slot: 'am',
-      startTime: '07:30',
+      slot: 'anytime',
+      startTime: '09:00',
       durationMin: 95,
       title: 'Progression Long Run',
       subtitle: 'BiegaTak · VDOT Guardrailed',
@@ -263,7 +278,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
         cns_metabolic: 30,
         totalTss: 108,
       },
-      rationale: 'Sunday endurance anchor with controlled aerobic finish.',
+      rationale: 'Sunday anytime endurance anchor with controlled aerobic finish.',
       priorityTier: 'primary_peak',
       deepLink: '../biegatak/dist/index.html',
       syncStatus: 'synced',
@@ -299,6 +314,98 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
   };
 }
 
+function normalizeSlot(rawSlot: string | undefined, isFlexibleDay: boolean): TimeSlot {
+  if (rawSlot === 'lunch' || rawSlot === 'evening' || rawSlot === 'anytime') {
+    if (isFlexibleDay && rawSlot !== 'anytime') return 'anytime';
+    if (!isFlexibleDay && rawSlot === 'anytime') return 'evening';
+    return rawSlot;
+  }
+  if (isFlexibleDay) return 'anytime';
+  if (rawSlot === 'evening') return 'evening';
+  // Legacy 'am' or 'pm' on a weekday -> 'lunch'
+  return 'lunch';
+}
+
+export function normalizeSztabState(state: SztabPersistedState): SztabPersistedState {
+  const weekStartIso = state.config?.weekStartIso || getMondayIso();
+  const rawAvail = Array.isArray(state.config?.availability) ? state.config.availability : [];
+  const availability: DayAvailability[] =
+    rawAvail.length === 7
+      ? rawAvail.map((raw) => {
+          const anyRaw = raw as unknown as Record<string, unknown>;
+          const date = String(anyRaw.date || weekStartIso);
+          const detectedHoliday = getIrishBankHoliday(date);
+          const isIrishBankHoliday =
+            typeof anyRaw.isIrishBankHoliday === 'boolean'
+              ? anyRaw.isIrishBankHoliday
+              : Boolean(detectedHoliday);
+          const holidayName =
+            typeof anyRaw.holidayName === 'string' && anyRaw.holidayName
+              ? anyRaw.holidayName
+              : detectedHoliday?.name;
+          const isFlexibleDay = isWeekendIso(date) || isIrishBankHoliday;
+
+          if (typeof anyRaw.lunch === 'boolean' && typeof anyRaw.anytime === 'boolean') {
+            return {
+              date,
+              lunch: anyRaw.lunch,
+              evening: Boolean(anyRaw.evening),
+              anytime: anyRaw.anytime,
+              isIrishBankHoliday,
+              holidayName,
+              maxHours: Math.max(0, Number(anyRaw.maxHours) || 0),
+            };
+          }
+
+          // Migrate legacy { am, pm, evening } availability
+          const hadAnyLegacy = Boolean(anyRaw.am || anyRaw.pm || anyRaw.evening);
+          return {
+            date,
+            lunch: isFlexibleDay ? false : Boolean(anyRaw.am || anyRaw.pm),
+            evening: isFlexibleDay ? false : Boolean(anyRaw.evening),
+            anytime: isFlexibleDay ? hadAnyLegacy : false,
+            isIrishBankHoliday,
+            holidayName,
+            maxHours: Math.max(0, Number(anyRaw.maxHours) || (isFlexibleDay ? 3.0 : 2.0)),
+          };
+        })
+      : createDefaultAvailability(weekStartIso);
+
+  const availByDate = new Map(availability.map((a) => [a.date, a]));
+
+  const sessions: SztabSession[] = (state.sessions || []).map((s) => {
+    const dayAvail = availByDate.get(s.date);
+    const isFlexibleDay = dayAvail
+      ? Boolean(dayAvail.anytime && !dayAvail.lunch && !dayAvail.evening)
+      : isWeekendIso(s.date) || getIrishBankHoliday(s.date) !== null;
+    const slot = normalizeSlot(s.slot, isFlexibleDay);
+    const startTime =
+      slot === 'lunch'
+        ? '12:30'
+        : slot === 'evening'
+          ? s.startTime && s.startTime >= '18:00'
+            ? s.startTime
+            : '18:30'
+          : s.startTime || '09:00';
+    return {
+      ...s,
+      slot,
+      startTime,
+    };
+  });
+
+  return {
+    ...state,
+    version: 2,
+    config: {
+      ...state.config,
+      weekStartIso,
+      availability,
+    },
+    sessions,
+  };
+}
+
 export function loadLocalSztabState(): SztabPersistedState {
   if (typeof window === 'undefined' || !window.localStorage) {
     return createDemoSnapshotState();
@@ -310,7 +417,7 @@ export function loadLocalSztabState(): SztabPersistedState {
     if (!parsed || !parsed.config || !Array.isArray(parsed.sessions)) {
       return createDemoSnapshotState();
     }
-    return parsed;
+    return normalizeSztabState(parsed);
   } catch {
     return createDemoSnapshotState();
   }
@@ -502,18 +609,97 @@ export async function hydrateCloudSecrets(
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { secrets?: Record<string, string> };
-    const secrets = data?.secrets;
-    if (!secrets || typeof secrets !== 'object') return null;
     const mapped: NonNullable<SztabPersistedState['localApiKeys']> = {};
-    if (secrets.deepseek_api_key) mapped.deepseek = secrets.deepseek_api_key;
-    if (secrets.gemini_api_key) mapped.gemini = secrets.gemini_api_key;
-    if (secrets.google_calendar_client_id) mapped.gcalClientId = secrets.google_calendar_client_id;
-    if (secrets.intervals_api_key) mapped.intervalsApiKey = secrets.intervals_api_key;
+    if (res.ok) {
+      const data = (await res.json()) as { secrets?: Record<string, string> };
+      const secrets = data?.secrets;
+      if (secrets && typeof secrets === 'object') {
+        if (secrets.deepseek_api_key) mapped.deepseek = secrets.deepseek_api_key;
+        if (secrets.gemini_api_key) mapped.gemini = secrets.gemini_api_key;
+        if (secrets.google_calendar_client_id) mapped.gcalClientId = secrets.google_calendar_client_id;
+        if (secrets.intervals_api_key) mapped.intervalsApiKey = secrets.intervals_api_key;
+        if (secrets.intervals_athlete_id) mapped.intervalsAthleteId = secrets.intervals_athlete_id;
+      }
+    }
+
+    // Best-effort fallback: pull Intervals.icu athleteId from BiegaTak cloud state if not yet in vault
+    if (!mapped.intervalsAthleteId) {
+      try {
+        const bRes = await fetchFn('/api/sync/state/biegatak', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        if (bRes.ok) {
+          const bData = (await bRes.json().catch(() => null)) as {
+            state?: {
+              athleteId?: string;
+              runtimeConfig?: { athleteId?: string };
+              config?: { athleteId?: string };
+            };
+          } | null;
+          const athleteId =
+            bData?.state?.athleteId ||
+            bData?.state?.runtimeConfig?.athleteId ||
+            bData?.state?.config?.athleteId;
+          if (athleteId && typeof athleteId === 'string') {
+            mapped.intervalsAthleteId = athleteId.trim();
+          }
+        }
+      } catch {
+        // Ignore fallback errors
+      }
+    }
+
     return Object.keys(mapped).length > 0 ? mapped : null;
   } catch {
     return null;
+  }
+}
+
+export async function saveCloudSecrets(
+  keys: Partial<NonNullable<SztabPersistedState['localApiKeys']>>,
+  deps: CloudSyncDeps = {},
+): Promise<{ ok: boolean; savedKeys: string[]; error?: string }> {
+  const user = await getCloudIdentityUser(deps);
+  if (!user) {
+    return { ok: false, savedKeys: [], error: 'Sign in to PAWEL-DOS Cloud Sync to save secrets.' };
+  }
+  const payload: Record<string, string> = {};
+  if (keys.deepseek !== undefined) payload.deepseek_api_key = keys.deepseek.trim();
+  if (keys.gemini !== undefined) payload.gemini_api_key = keys.gemini.trim();
+  if (keys.gcalClientId !== undefined) payload.google_calendar_client_id = keys.gcalClientId.trim();
+  if (keys.intervalsApiKey !== undefined) payload.intervals_api_key = keys.intervalsApiKey.trim();
+  if (keys.intervalsAthleteId !== undefined) payload.intervals_athlete_id = keys.intervalsAthleteId.trim();
+
+  const savedKeys = Object.keys(payload);
+  if (savedKeys.length === 0) {
+    return { ok: true, savedKeys: [] };
+  }
+
+  const fetchFn = deps.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn('/api/sync/secrets', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secrets: payload }),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      return {
+        ok: false,
+        savedKeys: [],
+        error: errBody?.error || `Cloud vault returned HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, savedKeys };
+  } catch (err) {
+    return {
+      ok: false,
+      savedKeys: [],
+      error: err instanceof Error ? err.message : 'Network error',
+    };
   }
 }
 
@@ -657,10 +843,10 @@ export async function pullSztabFromCloud(
         writeSyncRevision(remote.revision);
       }
       if (remote?.state && Array.isArray(remote.state.sessions)) {
-        const merged: SztabPersistedState = {
+        const merged: SztabPersistedState = normalizeSztabState({
           ...remote.state,
           localApiKeys: local.localApiKeys,
-        };
+        });
         saveLocalSztabState(merged);
         writeCrossAppLocalMirrors(merged);
         return {

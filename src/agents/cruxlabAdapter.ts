@@ -1,11 +1,42 @@
 import { addDaysIso } from '../engine/loadForecast.ts';
-import type { OrchestrationConfig, SztabSession } from '../types/sztab.ts';
+import {
+  allocateSportDurations,
+  findBestPlacement,
+  scaleDurationAndLoad,
+} from '../engine/slotScheduler.ts';
+import type {
+  CalendarBusyBlock,
+  OrchestrationConfig,
+  SztabSession,
+  TimeSlot,
+} from '../types/sztab.ts';
+
+interface ClimbTemplate {
+  dayOffset: number;
+  preferredSlots: TimeSlot[];
+  title: string;
+  category: string;
+  durationMin: number;
+  intensity: SztabSession['intensity'];
+  rpe: number;
+  tss: number;
+  tendon: number;
+  cns: number;
+  rationale: string;
+}
 
 export async function proposeCruxlabSessions(
   config: OrchestrationConfig,
+  existingSessions: SztabSession[] = [],
+  busyBlocks: CalendarBusyBlock[] = [],
 ): Promise<{ sessions: SztabSession[]; note: string }> {
   const dir = config.sportDirectives.cruxlab;
-  if (!dir.included || dir.priorityTier === 'excluded' || dir.maxSessionsPerWeek <= 0) {
+  if (
+    !dir.included ||
+    dir.priorityTier === 'excluded' ||
+    dir.maxSessionsPerWeek <= 0 ||
+    dir.maxHoursPerWeek <= 0
+  ) {
     return {
       sessions: [],
       note: 'CruxLab excluded by directive — 0 climbing/hangboard sessions scheduled.',
@@ -13,26 +44,12 @@ export async function proposeCruxlabSessions(
   }
 
   // Enforce >=48h spacing between high-tendon sessions (Mon/Thu or Tue/Fri or Wed/Sat)
-  const templates: Array<{
-    dayOffset: number;
-    slot: 'am' | 'pm' | 'evening';
-    startTime: string;
-    title: string;
-    category: string;
-    durationMin: number;
-    intensity: SztabSession['intensity'];
-    rpe: number;
-    tss: number;
-    tendon: number;
-    cns: number;
-    rationale: string;
-  }> =
+  const baseTemplates: ClimbTemplate[] =
     dir.priorityTier === 'primary_peak'
       ? [
           {
             dayOffset: 0, // Mon
-            slot: 'evening',
-            startTime: '18:30',
+            preferredSlots: ['evening', 'anytime', 'lunch'],
             title: 'Max Hang + Limit Bouldering',
             category: 'max_hang',
             durationMin: 75,
@@ -45,8 +62,7 @@ export async function proposeCruxlabSessions(
           },
           {
             dayOffset: 3, // Thu (72h after Mon)
-            slot: 'evening',
-            startTime: '18:30',
+            preferredSlots: ['evening', 'anytime', 'lunch'],
             title: 'Project Bouldering & Power Endurance',
             category: 'bouldering',
             durationMin: 80,
@@ -59,8 +75,7 @@ export async function proposeCruxlabSessions(
           },
           {
             dayOffset: 5, // Sat (48h after Thu, moderate tendon)
-            slot: 'pm',
-            startTime: '14:00',
+            preferredSlots: ['anytime', 'evening'],
             title: 'Aerobic ARC & Footwork Flow',
             category: 'endurance_arc',
             durationMin: 60,
@@ -71,13 +86,25 @@ export async function proposeCruxlabSessions(
             cns: 14,
             rationale: 'Low-intensity capillary & technique volume with minimal pulley strain.',
           },
+          {
+            dayOffset: 2, // Wed
+            preferredSlots: ['evening', 'lunch', 'anytime'],
+            title: 'Slab Technique & Movement Drills',
+            category: 'endurance_arc',
+            durationMin: 55,
+            intensity: 'low',
+            rpe: 4,
+            tss: 36,
+            tendon: 18,
+            cns: 12,
+            rationale: 'Low-crimp footwork & balance session respecting pulley recovery.',
+          },
         ]
       : dir.priorityTier === 'secondary_build'
         ? [
             {
               dayOffset: 0, // Mon
-              slot: 'evening',
-              startTime: '18:30',
+              preferredSlots: ['evening', 'anytime', 'lunch'],
               title: 'Sub-Max Hangboard + Technical Bouldering',
               category: 'bouldering',
               durationMin: 65,
@@ -90,8 +117,7 @@ export async function proposeCruxlabSessions(
             },
             {
               dayOffset: 3, // Thu
-              slot: 'evening',
-              startTime: '18:30',
+              preferredSlots: ['evening', 'anytime', 'lunch'],
               title: 'Volume Climbing & Technique',
               category: 'endurance_arc',
               durationMin: 60,
@@ -102,12 +128,24 @@ export async function proposeCruxlabSessions(
               cns: 20,
               rationale: 'Controlled climbing volume respecting 48h pulley spacing.',
             },
+            {
+              dayOffset: 5, // Sat
+              preferredSlots: ['anytime', 'evening'],
+              title: 'Aerobic ARC & Open-Hand Mileage',
+              category: 'endurance_arc',
+              durationMin: 60,
+              intensity: 'low',
+              rpe: 4,
+              tss: 40,
+              tendon: 20,
+              cns: 14,
+              rationale: 'Low-strain weekend/holiday endurance climbing.',
+            },
           ]
         : [
             {
               dayOffset: 2, // Wed
-              slot: 'evening',
-              startTime: '18:30',
+              preferredSlots: ['evening', 'anytime', 'lunch'],
               title: 'Movement & Aerobic Climbing Maintenance',
               category: 'endurance_arc',
               durationMin: 55,
@@ -118,23 +156,103 @@ export async function proposeCruxlabSessions(
               cns: 14,
               rationale: 'Preserves climbing movement skill without taxing running/strength recovery.',
             },
+            {
+              dayOffset: 5, // Sat
+              preferredSlots: ['anytime', 'evening'],
+              title: 'Technical Bouldering & Footwork Flow',
+              category: 'endurance_arc',
+              durationMin: 60,
+              intensity: 'low',
+              rpe: 4,
+              tss: 40,
+              tendon: 22,
+              cns: 14,
+              rationale: 'Second low-strain climbing touchpoint within weekly cap.',
+            },
+            {
+              dayOffset: 0, // Mon
+              preferredSlots: ['evening', 'lunch', 'anytime'],
+              title: 'Easy Volume & Core Tension Climb',
+              category: 'endurance_arc',
+              durationMin: 50,
+              intensity: 'low',
+              rpe: 4,
+              tss: 36,
+              tendon: 18,
+              cns: 12,
+              rationale: 'Gentle skill maintenance on open holds.',
+            },
           ];
 
-  const maxMinutes = dir.maxHoursPerWeek * 60;
+  const selectedTemplates: ClimbTemplate[] = [];
+  for (let i = 0; i < dir.maxSessionsPerWeek; i++) {
+    if (i < baseTemplates.length) {
+      selectedTemplates.push(baseTemplates[i]);
+    } else {
+      selectedTemplates.push({
+        dayOffset: (i * 2) % 7,
+        preferredSlots: ['evening', 'anytime', 'lunch'],
+        title: `Aerobic ARC & Technique #${i + 1}`,
+        category: 'endurance_arc',
+        durationMin: 55,
+        intensity: 'low',
+        rpe: 4,
+        tss: 36,
+        tendon: 18,
+        cns: 12,
+        rationale: 'Low-tendon technique volume to fulfill weekly climbing target.',
+      });
+    }
+  }
+
+  const targetDurations = allocateSportDurations(
+    selectedTemplates.map((t) => t.durationMin),
+    dir.maxHoursPerWeek,
+    35,
+    120,
+  );
+
+  const maxMinutes = Math.round(dir.maxHoursPerWeek * 60);
   let usedMinutes = 0;
   const sessions: SztabSession[] = [];
+  const allScheduled = [...existingSessions];
+  const highTendonDates: string[] = [];
 
-  for (const tpl of templates) {
-    if (sessions.length >= dir.maxSessionsPerWeek) break;
-    if (usedMinutes + tpl.durationMin > maxMinutes && sessions.length > 0) continue;
-    const date = addDaysIso(config.weekStartIso, tpl.dayOffset);
-    usedMinutes += tpl.durationMin;
-    sessions.push({
-      id: `sz-climb-${date}-${tpl.category}`,
+  for (let idx = 0; idx < selectedTemplates.length; idx++) {
+    const tpl = selectedTemplates[idx];
+    const remainingBudget = maxMinutes - usedMinutes;
+    if (remainingBudget < 25) break;
+
+    const isHighTendon =
+      tpl.tendon >= 35 || tpl.intensity === 'high' || tpl.category === 'max_hang';
+
+    // Protect >=48h spacing between high-tendon sessions
+    const avoidDates = new Set<string>();
+    if (isHighTendon) {
+      for (const htDate of highTendonDates) {
+        avoidDates.add(htDate);
+        avoidDates.add(addDaysIso(htDate, 1));
+        avoidDates.add(addDaysIso(htDate, -1));
+      }
+    }
+
+    const desiredDuration = Math.min(targetDurations[idx] ?? tpl.durationMin, remainingBudget);
+    const placement = findBestPlacement(config, allScheduled, busyBlocks, {
+      preferredDayOffsets: [tpl.dayOffset],
+      preferredSlots: tpl.preferredSlots,
+      desiredDurationMin: desiredDuration,
+      avoidDates,
+      avoidSameSportOnDay: 'cruxlab',
+    });
+    if (!placement) continue;
+
+    const finalDuration = Math.min(placement.durationMin, remainingBudget);
+    const baseSession: SztabSession = {
+      id: `sz-climb-${placement.date}-${tpl.category}-${idx}`,
       sport: 'cruxlab',
-      date,
-      slot: tpl.slot,
-      startTime: tpl.startTime,
+      date: placement.date,
+      slot: placement.slot,
+      startTime: placement.startTime,
       durationMin: tpl.durationMin,
       title: tpl.title,
       subtitle: 'CruxLab · 48h Pulley Guardrail',
@@ -150,13 +268,21 @@ export async function proposeCruxlabSessions(
       },
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
-      deepLink: '../climbing_app/dist/index.html',
+      deepLink: '../cruxlab/dist/index.html',
       syncStatus: 'staged',
-    });
+    };
+
+    const scaled = scaleDurationAndLoad(baseSession, finalDuration);
+    sessions.push(scaled);
+    allScheduled.push(scaled);
+    usedMinutes += scaled.durationMin;
+    if (isHighTendon) {
+      highTendonDates.push(placement.date);
+    }
   }
 
   return {
     sessions,
-    note: `CruxLab proposed ${sessions.length} session(s) respecting >=48h pulley recovery.`,
+    note: `CruxLab proposed ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h cap) respecting >=48h pulley recovery.`,
   };
 }

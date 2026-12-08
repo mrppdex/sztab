@@ -20,6 +20,7 @@ import type {
   SztabSession,
   TimeSlot,
 } from '../types/sztab';
+import { isWeekendIso } from '../engine/irishHolidays';
 import {
   formatDayLabel,
   formatMinutes,
@@ -59,9 +60,9 @@ interface ArcGeometry {
 }
 
 const SLOTS: Array<{ id: TimeSlot; label: string; window: string }> = [
-  { id: 'am', label: 'AM', window: '06:00–11:30' },
-  { id: 'pm', label: 'PM', window: '12:00–17:00' },
-  { id: 'evening', label: 'EVE', window: '17:30–21:30' },
+  { id: 'lunch', label: 'LUNCH', window: '45–60m · 12:30' },
+  { id: 'evening', label: 'EVE', window: 'After 18:00' },
+  { id: 'anytime', label: 'ANYTIME', window: 'Wknd / IE Hol' },
 ];
 
 function addDaysIso(iso: string, days: number): string {
@@ -493,12 +494,32 @@ export function UnifiedCalendar({
               </div>
               {weekDates.map((date) => {
                 const { weekday, shortDate } = formatDayLabel(date);
+                const dayAvail = availability.find((a) => a.date === date);
+                const isHol = Boolean(dayAvail?.isIrishBankHoliday);
+                const isWknd = isWeekendIso(date);
                 return (
                   <div
                     key={date}
-                    className="rounded-lg bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-center"
+                    title={isHol && dayAvail?.holidayName ? `Irish Bank Holiday: ${dayAvail.holidayName}` : undefined}
+                    className={`rounded-lg border px-2.5 py-1.5 text-center ${
+                      isHol
+                        ? 'bg-emerald-500/10 border-emerald-500/35'
+                        : 'bg-[var(--bg-surface-elevated)] border-[var(--border-subtle)]'
+                    }`}
                   >
-                    <div className="text-xs font-bold text-[var(--text-primary)]">{weekday}</div>
+                    <div className="flex items-center justify-center gap-1 text-xs font-bold text-[var(--text-primary)]">
+                      <span>{weekday}</span>
+                      {isHol && (
+                        <span className="rounded px-1 py-0.5 text-[9px] font-semibold bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                          IE Hol
+                        </span>
+                      )}
+                      {!isHol && isWknd && (
+                        <span className="rounded px-1 py-0.5 text-[9px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                          Wknd
+                        </span>
+                      )}
+                    </div>
                     <div className="font-mono-num text-[11px] text-[var(--text-muted)]">
                       {shortDate}
                     </div>
@@ -528,14 +549,17 @@ export function UnifiedCalendar({
                     const cellSessions = sessions.filter(
                       (s) => s.date === date && s.slot === slot.id,
                     );
+                    const dayAvail = availability.find((a) => a.date === date);
                     const cellBusy = busyBlocks.filter((b) => {
                       if (b.date !== date) return false;
                       const hour = Number(b.startTime.split(':')[0] ?? 12);
-                      if (slot.id === 'am') return hour < 12;
-                      if (slot.id === 'pm') return hour >= 12 && hour < 17;
-                      return hour >= 17;
+                      if (dayAvail?.anytime && !dayAvail.lunch && !dayAvail.evening) {
+                        return slot.id === 'anytime';
+                      }
+                      if (slot.id === 'lunch') return hour >= 11 && hour < 15;
+                      if (slot.id === 'evening') return hour >= 18;
+                      return hour < 11 || (hour >= 15 && hour < 18);
                     });
-                    const dayAvail = availability.find((a) => a.date === date);
                     const isOpen = dayAvail ? dayAvail[slot.id] : true;
                     const isDropHere = dropTarget === cellKey;
 

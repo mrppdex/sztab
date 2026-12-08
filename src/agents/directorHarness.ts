@@ -1,12 +1,21 @@
 import { analyzeCausalEdges, findBusyConflicts } from '../engine/interference.ts';
-import { addDaysIso } from '../engine/loadForecast.ts';
+import {
+  defaultStartTimeForSlot,
+  enforcePlanConstraints,
+  findBestPlacement,
+  getOpenSlotsForDay,
+  LUNCH_MAX_MINUTES,
+  normalizeStartTimeForSlot,
+} from '../engine/slotScheduler.ts';
 import type {
   CalendarBusyBlock,
   NegotiationTurn,
   OrchestrationConfig,
   OrchestrationProposal,
   PlanDiffItem,
+  SportId,
   SztabSession,
+  TimeSlot,
 } from '../types/sztab.ts';
 import { proposeBiegatakSessions } from './biegatakAdapter.ts';
 import { proposeCruxlabSessions } from './cruxlabAdapter.ts';
@@ -69,85 +78,364 @@ function computePlanDiff(
   return diff;
 }
 
-async function maybeEnrichSummaryWithByok(
+interface AiOrchestrationPayload {
+  summary?: string;
+  negotiation?: Array<{
+    round?: number;
+    speaker?: string;
+    stance?: string;
+    message?: string;
+  }>;
+  sessions?: Array<{
+    id?: string;
+    sport?: string;
+    date?: string;
+    slot?: string;
+    startTime?: string;
+    durationMin?: number;
+    title?: string;
+    category?: string;
+    intensity?: string;
+    rpe?: number;
+    rationale?: string;
+    exercises?: string[];
+    systemLoad?: {
+      aerobic_cardio?: number;
+      muscular_eccentric?: number;
+      tendon_pulley?: number;
+      cns_metabolic?: number;
+      totalTss?: number;
+    };
+  }>;
+}
+
+function extractJsonObject(raw: string): AiOrchestrationPayload | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Strip optional markdown code fences
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1)) as AiOrchestrationPayload;
+  } catch {
+    return null;
+  }
+}
+
+const SPEAKER_LABELS: Record<'director' | SportId, string> = {
+  director: 'Head-Coach Director (AI)',
+  biegatak: 'BiegaTak Run Coach',
+  fieldwork: 'Fieldwork Strength Coach',
+  cruxlab: 'CruxLab Climb Coach',
+};
+
+const SPORT_DEEP_LINKS: Record<SportId, string> = {
+  biegatak: '../biegatak/dist/index.html',
+  fieldwork: '../strength/',
+  cruxlab: '../cruxlab/dist/index.html',
+};
+
+function sanitizeAiSessions(
+  rawSessions: NonNullable<AiOrchestrationPayload['sessions']>,
   config: OrchestrationConfig,
-  baseSummary: string,
-  sessionCount: number,
-  criticalCount: number,
+  busyBlocks: CalendarBusyBlock[],
+): SztabSession[] {
+  const validSports: SportId[] = ['biegatak', 'fieldwork', 'cruxlab'];
+  const validSlots: TimeSlot[] = ['lunch', 'evening', 'anytime'];
+  const validIntensities: SztabSession['intensity'][] = ['low', 'moderate', 'high', 'max'];
+
+  const built: SztabSession[] = [];
+  rawSessions.forEach((raw, idx) => {
+    const sport = validSports.includes(raw.sport as SportId) ? (raw.sport as SportId) : null;
+    if (!sport) return;
+    const dir = config.sportDirectives[sport];
+    if (!dir || !dir.included || dir.priorityTier === 'excluded') return;
+
+    const date =
+      typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date)
+        ? raw.date
+        : config.availability[idx % config.availability.length]?.date ?? config.weekStartIso;
+    const slot: TimeSlot = validSlots.includes(raw.slot as TimeSlot)
+      ? (raw.slot as TimeSlot)
+      : 'evening';
+    const durationMin = Math.max(20, Math.min(180, Math.round(Number(raw.durationMin) || 50)));
+    const startTime = normalizeStartTimeForSlot(slot, raw.startTime);
+    const intensity: SztabSession['intensity'] = validIntensities.includes(
+      raw.intensity as SztabSession['intensity'],
+    )
+      ? (raw.intensity as SztabSession['intensity'])
+      : 'moderate';
+    const rpe = Math.max(1, Math.min(10, Math.round(Number(raw.rpe) || 6)));
+    const sl = raw.systemLoad ?? {};
+    const totalTss = Math.max(15, Math.min(200, Math.round(Number(sl.totalTss) || durationMin * 0.9)));
+
+    built.push({
+      id:
+        typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim()
+          : `sz-ai-${sport}-${date}-${idx}`,
+      sport,
+      date,
+      slot,
+      startTime,
+      durationMin,
+      title: String(raw.title || `${sport} session`).trim().slice(0, 90),
+      subtitle: `${SPEAKER_LABELS[sport]} · AI Orchestrated`,
+      category: String(raw.category || 'general').trim().slice(0, 40),
+      intensity,
+      rpe,
+      systemLoad: {
+        aerobic_cardio: Math.max(0, Math.round(Number(sl.aerobic_cardio) || (sport === 'biegatak' ? totalTss * 0.8 : 15))),
+        muscular_eccentric: Math.max(0, Math.round(Number(sl.muscular_eccentric) || (sport === 'fieldwork' ? 30 : 20))),
+        tendon_pulley: Math.max(0, Math.round(Number(sl.tendon_pulley) || (sport === 'cruxlab' ? 32 : 8))),
+        cns_metabolic: Math.max(0, Math.round(Number(sl.cns_metabolic) || Math.round(totalTss * 0.45))),
+        totalTss,
+      },
+      rationale: String(raw.rationale || 'Orchestrated by SZTAB AI Director.').trim(),
+      priorityTier: dir.priorityTier,
+      deepLink: SPORT_DEEP_LINKS[sport],
+      exercises: Array.isArray(raw.exercises)
+        ? raw.exercises.map((e) => String(e)).filter(Boolean).slice(0, 8)
+        : undefined,
+      syncStatus: 'staged',
+    });
+  });
+
+  return enforcePlanConstraints(built, config, busyBlocks);
+}
+
+function buildOrchestrationPrompt(
+  config: OrchestrationConfig,
+  draftSessions: SztabSession[],
+  busyBlocks: CalendarBusyBlock[],
+): { system: string; user: string } {
+  const system = `You are the Head-Coach Director of SZTAB, orchestrating a 3-sport weekly training plan across BiegaTak (running), Fieldwork (strength), and CruxLab (climbing).
+You MUST strictly obey EVERY constraint below:
+1. Sport caps: For each included sport, schedule up to maxSessionsPerWeek sessions (aim to meet the user's requested sessions and hours!) and NEVER exceed maxSessionsPerWeek or maxHoursPerWeek. Excluded sports MUST have 0 sessions.
+2. Time slots & Irish Bank Holidays:
+   - On standard Monday–Friday workdays, ONLY use "lunch" (45–60 min max, start 12:30) or "evening" (after 6pm, start >= 18:00) — and only if that slot is open on that day.
+   - On weekends (Sat/Sun) AND Irish Bank Holidays (marked anytime=true), use "anytime" (flexible start time, no 60m cap).
+   - Respect each day's maxHours and doubleDayAllowed=${config.doubleDayAllowed}.
+3. Cross-sport physiological guardrails:
+   - >=48h between high-tendon CruxLab sessions.
+   - Avoid heavy eccentric lower-body Fieldwork within 36h before a high-intensity or long BiegaTak run.
+   - Avoid stacking two high-intensity sessions <16h apart.
+   - Avoid Google Calendar busy blocks.
+Return ONLY valid JSON matching this exact schema:
+{
+  "summary": "2 concise sentences summarizing the orchestrated week and key trade-offs",
+  "negotiation": [
+    { "round": 1, "speaker": "director|biegatak|fieldwork|cruxlab", "stance": "propose|challenge|concede|approve", "message": "concise specific coaching turn" }
+  ],
+  "sessions": [
+    {
+      "id": "sz-...",
+      "sport": "biegatak|fieldwork|cruxlab",
+      "date": "YYYY-MM-DD",
+      "slot": "lunch|evening|anytime",
+      "startTime": "HH:mm",
+      "durationMin": 50,
+      "title": "Specific workout title",
+      "category": "threshold|intervals|easy_run|long_run|strength_lower|strength_upper|climbing_antagonist|mobility|max_hang|bouldering|endurance_arc",
+      "intensity": "low|moderate|high|max",
+      "rpe": 6,
+      "rationale": "Why this workout is placed here",
+      "exercises": ["optional list for fieldwork"],
+      "systemLoad": { "aerobic_cardio": 50, "muscular_eccentric": 25, "tendon_pulley": 10, "cns_metabolic": 30, "totalTss": 60 }
+    }
+  ]
+}`;
+
+  const user = JSON.stringify(
+    {
+      weekStartIso: config.weekStartIso,
+      doubleDayAllowed: config.doubleDayAllowed,
+      fieldworkSubFocus: config.fieldworkSubFocus,
+      sportDirectives: config.sportDirectives,
+      availability: config.availability,
+      targetEvents: config.targetEvents,
+      busyBlocks,
+      baselineDraftSessions: draftSessions.map((s) => ({
+        sport: s.sport,
+        date: s.date,
+        slot: s.slot,
+        startTime: s.startTime,
+        durationMin: s.durationMin,
+        title: s.title,
+        category: s.category,
+        intensity: s.intensity,
+        totalTss: s.systemLoad.totalTss,
+      })),
+    },
+    null,
+    2,
+  );
+
+  return { system, user };
+}
+
+interface AiCallResult {
+  ok: boolean;
+  payload?: AiOrchestrationPayload;
+  modelUsed?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+async function callAiDirector(
+  config: OrchestrationConfig,
+  draftSessions: SztabSession[],
+  busyBlocks: CalendarBusyBlock[],
   apiKeys?: { deepseek?: string; gemini?: string },
-): Promise<string> {
-  if (config.aiProvider === 'deepseek' && apiKeys?.deepseek) {
+  fetchImpl: typeof fetch = fetch,
+): Promise<AiCallResult> {
+  const t0 = Date.now();
+  const { system, user } = buildOrchestrationPrompt(config, draftSessions, busyBlocks);
+
+  if (config.aiProvider === 'deepseek') {
+    const key = apiKeys?.deepseek?.trim();
+    if (!key) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: 'No DeepSeek API key configured (sign in to Cloud Sync or add key in Vault).',
+      };
+    }
+    const model = config.aiModel?.trim() || 'deepseek-chat';
     try {
-      const res = await fetch('https://api.deepseek.com/chat/completions', {
+      const body: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        max_tokens: 2600,
+      };
+      // deepseek-chat supports json_object response_format; deepseek-reasoner does not always allow temperature/response_format
+      if (!model.includes('reasoner')) {
+        body.response_format = { type: 'json_object' };
+        body.temperature = 0.3;
+      }
+      const res = await fetchImpl('https://api.deepseek.com/chat/completions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKeys.deepseek}`,
+          Authorization: `Bearer ${key}`,
         },
-        body: JSON.stringify({
-          model: config.aiModel || 'deepseek-chat',
-          messages: [
-            {
-              role: 'system',
-              content:
-                'You are the Head Coach Director of SZTAB. Summarize the multi-sport weekly plan in 2 concise sentences.',
-            },
-            {
-              role: 'user',
-              content: `Summary: ${baseSummary}. Sessions: ${sessionCount}, Critical interferences: ${criticalCount}.`,
-            },
-          ],
-          max_tokens: 140,
-        }),
-        signal: AbortSignal.timeout(5000),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(45_000),
       });
-      if (res.ok) {
-        const json = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          modelUsed: model,
+          latencyMs: Date.now() - t0,
+          error: `DeepSeek API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
         };
-        const text = json.choices?.[0]?.message?.content?.trim();
-        if (text) return text;
       }
-    } catch {
-      // Fallback to deterministic summary
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const rawText = json.choices?.[0]?.message?.content ?? '';
+      const parsed = extractJsonObject(rawText);
+      if (!parsed || !Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+        return {
+          ok: false,
+          modelUsed: model,
+          latencyMs: Date.now() - t0,
+          error: 'DeepSeek response did not contain a valid JSON sessions array.',
+        };
+      }
+      return {
+        ok: true,
+        payload: parsed,
+        modelUsed: model,
+        latencyMs: Date.now() - t0,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        modelUsed: model,
+        latencyMs: Date.now() - t0,
+        error: err instanceof Error ? `DeepSeek request failed: ${err.message}` : 'DeepSeek request failed',
+      };
     }
   }
 
-  if (config.aiProvider === 'gemini' && apiKeys?.gemini) {
+  if (config.aiProvider === 'gemini') {
+    const key = apiKeys?.gemini?.trim();
+    if (!key) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: 'No Gemini API key configured (sign in to Cloud Sync or add key in Vault).',
+      };
+    }
+    const model = config.aiModel?.trim() || 'gemini-2.5-flash';
     try {
-      const model = config.aiModel || 'gemini-2.0-flash';
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKeys.gemini)}`,
+      const res = await fetchImpl(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `As Head Coach Director of SZTAB, write a crisp 2-sentence sign-off for: ${baseSummary} (${sessionCount} sessions, ${criticalCount} critical interferences).`,
-                  },
-                ],
-              },
-            ],
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: user }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.3,
+              maxOutputTokens: 2600,
+            },
           }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(45_000),
         },
       );
-      if (res.ok) {
-        const json = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          modelUsed: model,
+          latencyMs: Date.now() - t0,
+          error: `Gemini API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
         };
-        const text = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        if (text) return text;
       }
-    } catch {
-      // Fallback to deterministic summary
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      const parsed = extractJsonObject(rawText);
+      if (!parsed || !Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+        return {
+          ok: false,
+          modelUsed: model,
+          latencyMs: Date.now() - t0,
+          error: 'Gemini response did not contain a valid JSON sessions array.',
+        };
+      }
+      return {
+        ok: true,
+        payload: parsed,
+        modelUsed: model,
+        latencyMs: Date.now() - t0,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        modelUsed: model,
+        latencyMs: Date.now() - t0,
+        error: err instanceof Error ? `Gemini request failed: ${err.message}` : 'Gemini request failed',
+      };
     }
   }
 
-  return baseSummary;
+  return {
+    ok: false,
+    latencyMs: Date.now() - t0,
+  };
 }
 
 export async function runDirectorRoundTable(
@@ -155,6 +443,7 @@ export async function runDirectorRoundTable(
   currentSessions: SztabSession[],
   busyBlocks: CalendarBusyBlock[] = [],
   apiKeys?: { deepseek?: string; gemini?: string },
+  fetchImpl: typeof fetch = fetch,
 ): Promise<OrchestrationProposal> {
   const now = () => new Date().toISOString();
   const trace: NegotiationTurn[] = [];
@@ -165,12 +454,12 @@ export async function runDirectorRoundTable(
     speaker: 'director',
     speakerLabel: 'Head-Coach Director',
     stance: 'propose',
-    message: `Opening Round-Table for week ${config.weekStartIso}. Priorities: BiegaTak=${config.sportDirectives.biegatak.priorityTier}, Fieldwork=${config.sportDirectives.fieldwork.priorityTier} (${config.fieldworkSubFocus}), CruxLab=${config.sportDirectives.cruxlab.priorityTier}.`,
+    message: `Opening Round-Table for week ${config.weekStartIso}. Caps: BiegaTak=${config.sportDirectives.biegatak.maxSessionsPerWeek}x/${config.sportDirectives.biegatak.maxHoursPerWeek}h (${config.sportDirectives.biegatak.priorityTier}), Fieldwork=${config.sportDirectives.fieldwork.maxSessionsPerWeek}x/${config.sportDirectives.fieldwork.maxHoursPerWeek}h (${config.fieldworkSubFocus}), CruxLab=${config.sportDirectives.cruxlab.maxSessionsPerWeek}x/${config.sportDirectives.cruxlab.maxHoursPerWeek}h (${config.sportDirectives.cruxlab.priorityTier}).`,
     timestamp: now(),
   });
 
-  // Round 1: Domain Proposals
-  const biegatakRes = await proposeBiegatakSessions(config);
+  // Round 1: Domain Proposals (respecting availability, Lunch/Evening/Anytime, and session/hour budgets)
+  const biegatakRes = await proposeBiegatakSessions(config, [], busyBlocks);
   trace.push({
     id: 'turn-1-biegatak',
     round: 1,
@@ -182,7 +471,7 @@ export async function runDirectorRoundTable(
     timestamp: now(),
   });
 
-  const cruxlabRes = await proposeCruxlabSessions(config);
+  const cruxlabRes = await proposeCruxlabSessions(config, biegatakRes.sessions, busyBlocks);
   trace.push({
     id: 'turn-1-cruxlab',
     round: 1,
@@ -194,10 +483,11 @@ export async function runDirectorRoundTable(
     timestamp: now(),
   });
 
-  const fieldworkRes = await proposeFieldworkSessions(config, [
-    ...biegatakRes.sessions,
-    ...cruxlabRes.sessions,
-  ]);
+  const fieldworkRes = await proposeFieldworkSessions(
+    config,
+    [...biegatakRes.sessions, ...cruxlabRes.sessions],
+    busyBlocks,
+  );
   trace.push({
     id: 'turn-1-fieldwork',
     round: 1,
@@ -209,39 +499,61 @@ export async function runDirectorRoundTable(
     timestamp: now(),
   });
 
-  let combined: SztabSession[] = [
-    ...biegatakRes.sessions,
-    ...cruxlabRes.sessions,
-    ...fieldworkRes.sessions,
-  ];
+  let combined: SztabSession[] = enforcePlanConstraints(
+    [...biegatakRes.sessions, ...cruxlabRes.sessions, ...fieldworkRes.sessions],
+    config,
+    busyBlocks,
+  );
 
-  // Round 2: Cross-Sport Causal & Calendar Conflict Resolution
+  // Round 2: Cross-Sport Causal & Calendar Conflict Resolution (strictly inside the 7-day microcycle)
   let edges = analyzeCausalEdges(combined);
   const critical = edges.filter((e) => e.severity === 'critical');
 
   if (critical.length > 0) {
     for (const edge of critical) {
-      trace.push({
-        id: `turn-2-challenge-${edge.id}`,
-        round: 2,
-        speaker: 'director',
-        speakerLabel: 'Head-Coach Director',
-        stance: 'challenge',
-        message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Adjusting lower-priority session.`,
-        affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
-        timestamp: now(),
+      const target = combined.find((s) => s.id === edge.targetSessionId);
+      if (!target) continue;
+
+      const others = combined.filter((s) => s.id !== target.id);
+      const currentDayIdx = config.availability.findIndex((a) => a.date === target.date);
+      const avoidDates = new Set<string>([target.date]);
+      const placement = findBestPlacement(config, others, busyBlocks, {
+        preferredDayOffsets: [
+          (currentDayIdx + 1) % 7,
+          (currentDayIdx + 2) % 7,
+          (currentDayIdx + 6) % 7,
+        ],
+        preferredSlots: [target.slot],
+        desiredDurationMin: target.durationMin,
+        avoidDates,
+        avoidSameSportOnDay: target.sport,
       });
 
-      // Shift the source or target session by +1 day if safe
-      combined = combined.map((s) => {
-        if (s.id !== edge.targetSessionId) return s;
-        const shifted = addDaysIso(s.date, 1);
-        return {
-          ...s,
-          date: shifted,
-          rationale: `${s.rationale} [Director shifted +1d to clear ${edge.ruleId}]`,
-        };
-      });
+      if (placement) {
+        trace.push({
+          id: `turn-2-challenge-${edge.id}`,
+          round: 2,
+          speaker: 'director',
+          speakerLabel: 'Head-Coach Director',
+          stance: 'challenge',
+          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Moving "${target.title}" to ${placement.date} (${placement.slot.toUpperCase()} ${placement.startTime}).`,
+          affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
+          timestamp: now(),
+        });
+
+        combined = combined.map((s) =>
+          s.id === target.id
+            ? {
+                ...s,
+                date: placement.date,
+                slot: placement.slot,
+                startTime: placement.startTime,
+                durationMin: placement.durationMin,
+                rationale: `${s.rationale} [Director moved to ${placement.date} to clear ${edge.ruleId}]`,
+              }
+            : s,
+        );
+      }
     }
     edges = analyzeCausalEdges(combined);
   }
@@ -249,8 +561,12 @@ export async function runDirectorRoundTable(
   const busyConflicts = findBusyConflicts(combined, busyBlocks);
   if (busyConflicts.length > 0) {
     for (const { session, busyBlock } of busyConflicts) {
-      const nextSlot = session.slot === 'am' ? 'evening' : 'am';
-      const nextStart = nextSlot === 'am' ? '06:30' : '18:30';
+      const avail = config.availability.find((a) => a.date === session.date);
+      const openSlots = getOpenSlotsForDay(avail);
+      const nextSlot: TimeSlot =
+        openSlots.find((sl) => sl !== session.slot) ??
+        (session.slot === 'lunch' ? 'evening' : 'lunch');
+      const nextStart = defaultStartTimeForSlot(nextSlot);
       trace.push({
         id: `turn-2-gcal-${session.id}`,
         round: 2,
@@ -262,40 +578,114 @@ export async function runDirectorRoundTable(
         timestamp: now(),
       });
       combined = combined.map((s) =>
-        s.id === session.id ? { ...s, slot: nextSlot, startTime: nextStart } : s,
+        s.id === session.id
+          ? {
+              ...s,
+              slot: nextSlot,
+              startTime: nextStart,
+              durationMin:
+                nextSlot === 'lunch' ? Math.min(s.durationMin, LUNCH_MAX_MINUTES) : s.durationMin,
+            }
+          : s,
       );
     }
     edges = analyzeCausalEdges(combined);
   }
 
-  // Round 3: Sign-Off
+  // Round 2.5 / 3: Real AI Orchestration when DeepSeek or Gemini is selected
+  let aiUsed = false;
+  let aiModelUsed: string | undefined;
+  let aiLatencyMs: number | undefined;
+  let aiFallbackReason: string | undefined;
+  let aiSummary: string | undefined;
+
+  if (config.aiProvider === 'deepseek' || config.aiProvider === 'gemini') {
+    const aiRes = await callAiDirector(config, combined, busyBlocks, apiKeys, fetchImpl);
+    aiLatencyMs = aiRes.latencyMs;
+    aiModelUsed = aiRes.modelUsed;
+
+    if (aiRes.ok && aiRes.payload?.sessions) {
+      const sanitized = sanitizeAiSessions(aiRes.payload.sessions, config, busyBlocks);
+      if (sanitized.length > 0) {
+        combined = sanitized;
+        edges = analyzeCausalEdges(combined);
+        aiUsed = true;
+        aiSummary = aiRes.payload.summary?.trim();
+
+        if (Array.isArray(aiRes.payload.negotiation) && aiRes.payload.negotiation.length > 0) {
+          const validStances: NegotiationTurn['stance'][] = [
+            'propose',
+            'challenge',
+            'concede',
+            'approve',
+            'veto',
+          ];
+          const validSpeakers: Array<'director' | SportId> = [
+            'director',
+            'biegatak',
+            'fieldwork',
+            'cruxlab',
+          ];
+          aiRes.payload.negotiation.forEach((turn, idx) => {
+            const spk = validSpeakers.includes(turn.speaker as 'director' | SportId)
+              ? (turn.speaker as 'director' | SportId)
+              : 'director';
+            const stance = validStances.includes(turn.stance as NegotiationTurn['stance'])
+              ? (turn.stance as NegotiationTurn['stance'])
+              : 'propose';
+            if (turn.message && String(turn.message).trim()) {
+              trace.push({
+                id: `turn-ai-${idx}`,
+                round: Number(turn.round) || 2,
+                speaker: spk,
+                speakerLabel: SPEAKER_LABELS[spk],
+                stance,
+                message: String(turn.message).trim(),
+                timestamp: now(),
+              });
+            }
+          });
+        }
+      } else {
+        aiFallbackReason = 'AI returned 0 valid sessions after constraint checks; kept deterministic plan.';
+      }
+    } else {
+      aiFallbackReason = aiRes.error || 'AI provider unavailable; used deterministic local staff.';
+    }
+
+    if (!aiUsed && aiFallbackReason) {
+      trace.push({
+        id: 'turn-2-ai-fallback',
+        round: 2,
+        speaker: 'director',
+        speakerLabel: 'Head-Coach Director',
+        stance: 'concede',
+        message: `AI orchestration fallback (${config.aiProvider}): ${aiFallbackReason} Using deterministic constraint-checked staff plan.`,
+        timestamp: now(),
+      });
+    }
+  }
+
+  // Final Sign-Off
   const remainingCritical = edges.filter((e) => e.severity === 'critical').length;
   const totalHours =
     Math.round((combined.reduce((sum, s) => sum + s.durationMin, 0) / 60) * 10) / 10;
 
+  const activeSportNames = (['biegatak', 'fieldwork', 'cruxlab'] as SportId[])
+    .filter((sp) => combined.some((s) => s.sport === sp))
+    .map((sp) => (sp === 'biegatak' ? 'BiegaTak' : sp === 'fieldwork' ? 'Fieldwork' : 'CruxLab'));
+
   const baseSummary = `Orchestrated ${combined.length} sessions (${totalHours}h total) across ${
-    [
-      biegatakRes.sessions.length > 0 ? 'BiegaTak' : null,
-      fieldworkRes.sessions.length > 0 ? 'Fieldwork' : null,
-      cruxlabRes.sessions.length > 0 ? 'CruxLab' : null,
-    ]
-      .filter(Boolean)
-      .join(' + ') || '0 sports'
+    activeSportNames.join(' + ') || '0 sports'
   } with ${remainingCritical} critical interference(s).`;
 
-  const summary = await maybeEnrichSummaryWithByok(
-    config,
-    baseSummary,
-    combined.length,
-    remainingCritical,
-    apiKeys,
-  );
+  const summary = aiSummary || baseSummary;
 
   trace.push({
     id: 'turn-3-approve',
     round: 3,
     speaker: 'director',
-    speakerLabel: 'Head-Coach Director',
+    speakerLabel: aiUsed ? `Head-Coach Director (${aiModelUsed})` : 'Head-Coach Director',
     stance: 'approve',
     message: summary,
     timestamp: now(),
@@ -309,5 +699,9 @@ export async function runDirectorRoundTable(
     summary,
     generatedAt: now(),
     modeUsed: biegatakRes.usedLiveApi ? 'live_biegatak' : config.aiProvider,
+    aiUsed,
+    aiModelUsed,
+    aiLatencyMs,
+    aiFallbackReason,
   };
 }

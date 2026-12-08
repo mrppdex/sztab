@@ -5,11 +5,7 @@ import type {
   TimeSlot,
 } from '../types/sztab.ts';
 
-const SLOT_DEFAULT_TIME: Record<TimeSlot, string> = {
-  am: '07:00',
-  pm: '13:00',
-  evening: '18:00',
-};
+import { SLOT_DEFAULT_TIME } from './slotScheduler.ts';
 
 export function parseSessionTimestamp(session: SztabSession): number {
   const time = session.startTime || SLOT_DEFAULT_TIME[session.slot] || '08:00';
@@ -154,7 +150,7 @@ export function analyzeCausalEdges(sessions: SztabSession[]): CausalEdge[] {
           ruleId: 'DOUBLE_DAY_GAP',
           title: 'Compressed Same-Day Window (<4h)',
           explanation: `${a.title} and ${b.title} are separated by ${hoursApart}h, leaving minimal time for refueling.`,
-          recommendation: 'Separate AM/PM sessions by at least 5-6 hours.',
+          recommendation: 'Separate same-day sessions (e.g. Lunch + Evening) by at least 5 hours.',
         });
       }
 

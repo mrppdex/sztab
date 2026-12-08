@@ -4,6 +4,9 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Dumbbell,
   Footprints,
   KeyRound,
@@ -14,6 +17,7 @@ import {
   Target,
   Trash2,
 } from 'lucide-react';
+import { isWeekendIso } from '../engine/irishHolidays';
 import type {
   AiProviderMode,
   DayAvailability,
@@ -37,6 +41,8 @@ import {
 interface CommandDeckProps {
   config: OrchestrationConfig;
   localApiKeys?: SztabPersistedState['localApiKeys'];
+  cloudSignedIn?: boolean;
+  cloudSecretsLoaded?: string[];
   isNegotiating: boolean;
   onUpdateSportDirective: (sport: SportId, patch: Partial<SportDirective>) => void;
   onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
@@ -46,6 +52,8 @@ interface CommandDeckProps {
   onRemoveTargetEvent: (id: string) => void;
   onUpdateConfig: (patch: Partial<OrchestrationConfig>) => void;
   onUpdateApiKeys: (patch: NonNullable<SztabPersistedState['localApiKeys']>) => void;
+  onRefreshCloudSecrets?: () => Promise<string[]>;
+  onSaveCloudSecrets?: () => Promise<{ ok: boolean; savedKeys: string[]; error?: string }>;
   onRunRoundTable: () => void;
 }
 
@@ -67,20 +75,22 @@ const PROVIDER_PRESETS: Record<AiProviderMode, { label: string; defaultModel: st
     desc: 'Calls /biegatak-api/api/coach/orchestrate when online, local fallback',
   },
   deepseek: {
-    label: 'BYOK DeepSeek',
-    defaultModel: 'deepseek-reasoner',
-    desc: 'Uses your DeepSeek API key for Director synthesis',
+    label: 'AI Director · DeepSeek',
+    defaultModel: 'deepseek-chat',
+    desc: 'Full multi-sport AI orchestration using your DeepSeek API key (auto-loaded from Cloud Vault)',
   },
   gemini: {
-    label: 'BYOK Gemini',
+    label: 'AI Director · Gemini',
     defaultModel: 'gemini-2.5-flash',
-    desc: 'Uses your Gemini API key for Director synthesis',
+    desc: 'Full multi-sport AI orchestration using your Gemini API key (auto-loaded from Cloud Vault)',
   },
 };
 
 export function CommandDeck({
   config,
   localApiKeys,
+  cloudSignedIn = false,
+  cloudSecretsLoaded = [],
   isNegotiating,
   onUpdateSportDirective,
   onSetFieldworkSubFocus,
@@ -90,9 +100,12 @@ export function CommandDeck({
   onRemoveTargetEvent,
   onUpdateConfig,
   onUpdateApiKeys,
+  onRefreshCloudSecrets,
+  onSaveCloudSecrets,
   onRunRoundTable,
 }: CommandDeckProps) {
   const [showKeys, setShowKeys] = useState(false);
+  const [vaultBusy, setVaultBusy] = useState(false);
   const [newEventName, setNewEventName] = useState('');
   const [newEventSport, setNewEventSport] = useState<SportId>('biegatak');
   const [newEventDate, setNewEventDate] = useState(config.weekStartIso);
@@ -391,10 +404,10 @@ export function CommandDeck({
                 id="availability-heading"
                 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
               >
-                3. 7-Day Availability &amp; AM/PM Double-Day Matrix
+                3. 7-Day Availability &amp; Irish Bank Holiday Schedule
               </h3>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Toggle open training windows and daily hour ceilings.
+                Mon–Fri: Lunch (45–60m) &amp; Evening (after 6pm). Weekends &amp; Irish Bank Holidays: Anytime.
               </p>
             </div>
             <label className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] cursor-pointer">
@@ -405,7 +418,7 @@ export function CommandDeck({
                 onChange={(e) => onSetDoubleDayAllowed(e.target.checked)}
                 className="h-4 w-7"
               />
-              <span>Allow Double-Days (AM + PM)</span>
+              <span>Allow Double-Days (Lunch + Eve / 2× Anytime)</span>
             </label>
           </div>
 
@@ -414,31 +427,56 @@ export function CommandDeck({
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
                   <th className="py-2 pr-3 font-semibold">Day</th>
-                  <th className="py-2 px-2 font-semibold text-center">AM</th>
-                  <th className="py-2 px-2 font-semibold text-center">PM</th>
-                  <th className="py-2 px-2 font-semibold text-center">Evening</th>
+                  <th className="py-2 px-2 font-semibold text-center">Lunch (45–60m)</th>
+                  <th className="py-2 px-2 font-semibold text-center">Evening (18:00+)</th>
+                  <th className="py-2 px-2 font-semibold text-center">Anytime</th>
+                  <th className="py-2 px-2 font-semibold text-center">IE Hol</th>
                   <th className="py-2 pl-2 font-semibold text-right">Max Hrs</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {config.availability.map((day) => {
                   const { weekday, shortDate } = formatDayLabel(day.date);
+                  const weekend = isWeekendIso(day.date);
+                  const isHoliday = Boolean(day.isIrishBankHoliday);
                   return (
                     <tr key={day.date} className="hover:bg-[var(--bg-surface-elevated)]">
                       <td className="py-2 pr-3 font-medium text-[var(--text-primary)] whitespace-nowrap">
-                        <span>{weekday}</span>{' '}
-                        <span className="font-mono-num text-[var(--text-muted)]">{shortDate}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span>{weekday}</span>
+                          <span className="font-mono-num text-[var(--text-muted)]">{shortDate}</span>
+                          {isHoliday && (
+                            <span
+                              title={day.holidayName || 'Irish Bank Holiday'}
+                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                            >
+                              IE Hol
+                            </span>
+                          )}
+                          {weekend && !isHoliday && (
+                            <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                              Wknd
+                            </span>
+                          )}
+                        </div>
+                        {isHoliday && day.holidayName && (
+                          <div className="text-[10px] text-emerald-700 dark:text-emerald-300">
+                            {day.holidayName}
+                          </div>
+                        )}
                       </td>
-                      {(['am', 'pm', 'evening'] as const).map((slot) => (
+                      {(['lunch', 'evening', 'anytime'] as const).map((slot) => (
                         <td key={slot} className="py-2 px-2 text-center">
                           <button
                             type="button"
                             aria-pressed={day[slot]}
-                            aria-label={`${weekday} ${slot.toUpperCase()} available`}
+                            aria-label={`${weekday} ${slot} available`}
                             onClick={() => onUpdateAvailability(day.date, { [slot]: !day[slot] })}
-                            className={`min-w-[3.2rem] rounded-md px-2 py-1 font-mono-num text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            className={`min-w-[3.4rem] rounded-md px-2 py-1 font-mono-num text-[11px] font-semibold border transition-colors cursor-pointer ${
                               day[slot]
-                                ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                ? slot === 'anytime'
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
                                 : 'border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)]'
                             }`}
                           >
@@ -446,6 +484,34 @@ export function CommandDeck({
                           </button>
                         </td>
                       ))}
+                      <td className="py-2 px-2 text-center">
+                        <button
+                          type="button"
+                          disabled={weekend}
+                          aria-pressed={isHoliday}
+                          aria-label={`Toggle ${weekday} as Irish Bank Holiday`}
+                          onClick={() => {
+                            const nextHol = !isHoliday;
+                            onUpdateAvailability(day.date, {
+                              isIrishBankHoliday: nextHol,
+                              holidayName: nextHol ? day.holidayName || 'Bank Holiday / Day Off' : undefined,
+                              anytime: nextHol,
+                              lunch: !nextHol,
+                              evening: !nextHol,
+                              maxHours: nextHol ? Math.max(day.maxHours, 3.0) : Math.min(day.maxHours, 2.0),
+                            });
+                          }}
+                          className={`min-w-[2.6rem] rounded-md px-1.5 py-1 text-[10px] font-semibold border transition-colors ${
+                            weekend
+                              ? 'border-transparent text-[var(--text-muted)] opacity-40 cursor-not-allowed'
+                              : isHoliday
+                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 cursor-pointer'
+                                : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer'
+                          }`}
+                        >
+                          {weekend ? 'Wknd' : isHoliday ? 'YES' : 'No'}
+                        </button>
+                      </td>
                       <td className="py-2 pl-2 text-right">
                         <input
                           type="number"
@@ -632,7 +698,12 @@ export function CommandDeck({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
             >
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>BYOK &amp; Client IDs</span>
+              <span>Cloud Vault &amp; API Keys</span>
+              {cloudSecretsLoaded.length > 0 && (
+                <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  {cloudSecretsLoaded.length} cloud
+                </span>
+              )}
               {showKeys ? (
                 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
@@ -644,36 +715,101 @@ export function CommandDeck({
 
         <p className="mt-2 text-xs text-[var(--text-muted)]">
           {PROVIDER_PRESETS[config.aiProvider].desc}
+          {cloudSignedIn && cloudSecretsLoaded.length > 0 && (
+            <span className="ml-2 inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium">
+              <Cloud className="h-3 w-3 inline" aria-hidden="true" />
+              Cloud Vault synced ({cloudSecretsLoaded.join(', ')})
+            </span>
+          )}
         </p>
 
         {showKeys && (
-          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 border-t border-[var(--border-subtle)] pt-4">
-            {(
-              [
-                { key: 'deepseek', label: 'DeepSeek API Key', placeholder: 'sk-...' },
-                { key: 'gemini', label: 'Gemini API Key', placeholder: 'AIza...' },
-                { key: 'gcalClientId', label: 'Google OAuth Client ID', placeholder: '...apps.googleusercontent.com' },
-                { key: 'intervalsApiKey', label: 'Intervals.icu API Key', placeholder: 'Optional' },
-              ] as const
-            ).map((field) => (
-              <div key={field.key}>
-                <label
-                  htmlFor={`key-${field.key}`}
-                  className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
-                >
-                  {field.label}
-                </label>
-                <input
-                  id={`key-${field.key}`}
-                  type="password"
-                  autoComplete="off"
-                  placeholder={field.placeholder}
-                  value={localApiKeys?.[field.key] ?? ''}
-                  onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
-                />
+          <div className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              {(
+                [
+                  { key: 'deepseek', label: 'DeepSeek API Key', placeholder: 'sk-...', type: 'password' },
+                  { key: 'gemini', label: 'Gemini API Key', placeholder: 'AIza...', type: 'password' },
+                  { key: 'intervalsAthleteId', label: 'Intervals.icu Athlete ID', placeholder: 'i12345', type: 'text' },
+                  { key: 'intervalsApiKey', label: 'Intervals.icu API Key', placeholder: 'API key', type: 'password' },
+                  { key: 'gcalClientId', label: 'Google OAuth Client ID', placeholder: '...apps.googleusercontent.com', type: 'text' },
+                ] as const
+              ).map((field) => {
+                const isFromCloud = cloudSecretsLoaded.includes(field.key);
+                return (
+                  <div key={field.key}>
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <label
+                        htmlFor={`key-${field.key}`}
+                        className="block text-[11px] font-medium text-[var(--text-secondary)]"
+                      >
+                        {field.label}
+                      </label>
+                      {isFromCloud && (
+                        <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                          Cloud
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      id={`key-${field.key}`}
+                      type={field.type}
+                      autoComplete="off"
+                      placeholder={field.placeholder}
+                      value={localApiKeys?.[field.key] ?? ''}
+                      onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {cloudSignedIn
+                  ? 'Signed in to PAWEL-DOS Cloud Vault — secrets are encrypted (AES-256-GCM) and shared across BiegaTak, CruxLab & SZTAB.'
+                  : 'Sign in via the top bar to automatically retrieve your DeepSeek & Intervals.icu secrets from the Cloud Vault.'}
+              </p>
+              <div className="flex items-center gap-2">
+                {onRefreshCloudSecrets && (
+                  <button
+                    type="button"
+                    disabled={!cloudSignedIn || vaultBusy}
+                    onClick={async () => {
+                      setVaultBusy(true);
+                      try {
+                        await onRefreshCloudSecrets();
+                      } finally {
+                        setVaultBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <CloudDownload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Retrieve from Cloud
+                  </button>
+                )}
+                {onSaveCloudSecrets && (
+                  <button
+                    type="button"
+                    disabled={!cloudSignedIn || vaultBusy}
+                    onClick={async () => {
+                      setVaultBusy(true);
+                      try {
+                        await onSaveCloudSecrets();
+                      } finally {
+                        setVaultBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-sky-400 px-2.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 disabled:opacity-50 cursor-pointer"
+                  >
+                    <CloudUpload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Save to Cloud Vault
+                  </button>
+                )}
               </div>
-            ))}
+            </div>
           </div>
         )}
       </section>

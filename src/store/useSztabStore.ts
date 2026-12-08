@@ -12,6 +12,7 @@ import {
   initCloudIdentity,
   loadLocalSztabState,
   pullSztabFromCloud,
+  saveCloudSecrets,
   saveLocalSztabState,
   signInCloudWithEmail,
   signOutCloudSession,
@@ -54,6 +55,7 @@ export interface SztabStoreSnapshot {
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
   localApiKeys: SztabPersistedState['localApiKeys'];
+  cloudSecretsLoaded: string[];
   cloudStatus: CloudSyncStatus;
   isOrchestrating: boolean;
   lastMessage: string | null;
@@ -73,6 +75,7 @@ function buildDerived(
   persisted: SztabPersistedState,
   extras: {
     cloudStatus: CloudSyncStatus;
+    cloudSecretsLoaded: string[];
     isOrchestrating: boolean;
     lastMessage: string | null;
     whatIfComparisons: WhatIfComparison[];
@@ -112,6 +115,7 @@ function buildDerived(
 let persistedState: SztabPersistedState = loadLocalSztabState();
 let extrasState = {
   cloudStatus: { signedIn: false, mode: 'demo_snapshot' } as CloudSyncStatus,
+  cloudSecretsLoaded: [] as string[],
   isOrchestrating: false,
   lastMessage: null as string | null,
   whatIfComparisons: [] as WhatIfComparison[],
@@ -257,22 +261,96 @@ export const sztabActions = {
   },
 
   setLocalApiKey(
-    key: 'deepseek' | 'gemini' | 'gcalClientId' | 'intervalsApiKey',
+    key: 'deepseek' | 'gemini' | 'gcalClientId' | 'intervalsApiKey' | 'intervalsAthleteId',
     value: string,
   ) {
+    const nextKeys = {
+      ...(persistedState.localApiKeys ?? {}),
+      [key]: value,
+    };
+    let nextConfig = persistedState.config;
+    if (key === 'deepseek' && value.trim() && nextConfig.aiProvider === 'local') {
+      nextConfig = { ...nextConfig, aiProvider: 'deepseek', aiModel: 'deepseek-chat' };
+    } else if (key === 'gemini' && value.trim() && nextConfig.aiProvider === 'local') {
+      nextConfig = { ...nextConfig, aiProvider: 'gemini', aiModel: 'gemini-2.5-flash' };
+    }
     emit({
       ...persistedState,
-      localApiKeys: {
-        ...(persistedState.localApiKeys ?? {}),
-        [key]: value,
-      },
+      config: nextConfig,
+      localApiKeys: nextKeys,
     });
   },
 
+  async refreshCloudSecrets(): Promise<string[]> {
+    const secrets = await hydrateCloudSecrets();
+    if (!secrets) {
+      return [];
+    }
+    const loadedKeys = Object.keys(secrets).filter(
+      (k) => Boolean(secrets[k as keyof typeof secrets]),
+    );
+    const mergedKeys = { ...(persistedState.localApiKeys ?? {}), ...secrets };
+    let nextConfig = persistedState.config;
+    if (nextConfig.aiProvider === 'local') {
+      if (mergedKeys.deepseek) {
+        nextConfig = { ...nextConfig, aiProvider: 'deepseek', aiModel: 'deepseek-chat' };
+      } else if (mergedKeys.gemini) {
+        nextConfig = { ...nextConfig, aiProvider: 'gemini', aiModel: 'gemini-2.5-flash' };
+      }
+    }
+    emit(
+      {
+        ...persistedState,
+        config: nextConfig,
+        localApiKeys: mergedKeys,
+      },
+      {
+        cloudSecretsLoaded: loadedKeys,
+      },
+    );
+    return loadedKeys;
+  },
+
+  async saveSecretsToCloud(): Promise<{ ok: boolean; savedKeys: string[]; error?: string }> {
+    const res = await saveCloudSecrets(persistedState.localApiKeys ?? {});
+    if (res.ok) {
+      const loadedKeys = Object.keys(persistedState.localApiKeys ?? {}).filter(
+        (k) => Boolean(persistedState.localApiKeys?.[k as keyof NonNullable<SztabPersistedState['localApiKeys']>]),
+      );
+      emit(undefined, {
+        cloudSecretsLoaded: loadedKeys,
+        lastMessage:
+          res.savedKeys.length > 0
+            ? `Saved ${res.savedKeys.length} secret(s) to encrypted PAWEL-DOS Cloud Vault.`
+            : 'No secrets to save.',
+      });
+    } else if (res.error) {
+      emit(undefined, { lastMessage: `Cloud vault save failed: ${res.error}` });
+    }
+    return res;
+  },
+
   async runRoundTable(): Promise<OrchestrationProposal> {
+    // Ensure cloud secrets are hydrated if signed in and keys not yet loaded
+    if (
+      extrasState.cloudStatus.signedIn &&
+      (!persistedState.localApiKeys?.deepseek && !persistedState.localApiKeys?.gemini)
+    ) {
+      await sztabActions.refreshCloudSecrets();
+    }
+
+    const providerLabel =
+      persistedState.config.aiProvider === 'deepseek'
+        ? `DeepSeek (${persistedState.config.aiModel || 'deepseek-chat'})`
+        : persistedState.config.aiProvider === 'gemini'
+          ? `Gemini (${persistedState.config.aiModel || 'gemini-2.5-flash'})`
+          : persistedState.config.aiProvider === 'live_biegatak'
+            ? 'Live BiegaTak + Local Hybrid'
+            : 'Deterministic Local Staff';
+
     emit(undefined, {
       isOrchestrating: true,
-      lastMessage: 'Running Head-Coach Director & 3-App Round-Table...',
+      lastMessage: `Convening Head-Coach Director & 3-App Round-Table via ${providerLabel}…`,
     });
     try {
       const proposal = await runDirectorRoundTable(
@@ -281,9 +359,14 @@ export const sztabActions = {
         persistedState.busyBlocks,
         persistedState.localApiKeys,
       );
+      const statusPrefix = proposal.aiUsed
+        ? `[AI: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
+        : proposal.aiFallbackReason
+          ? `[Fallback: ${proposal.aiFallbackReason}] `
+          : '';
       emit(
         { ...persistedState, stagedProposal: proposal },
-        { isOrchestrating: false, lastMessage: proposal.summary },
+        { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
       );
       return proposal;
     } catch (err) {
@@ -404,20 +487,18 @@ export const sztabActions = {
       if (!nextUser) {
         emit(undefined, {
           cloudStatus: { signedIn: false, mode: 'demo_snapshot' },
+          cloudSecretsLoaded: [],
         });
       } else {
-        void sztabActions.pullCloudNow();
+        void (async () => {
+          await sztabActions.pullCloudNow();
+          await sztabActions.refreshCloudSecrets();
+        })();
       }
     });
     if (user) {
       await sztabActions.pullCloudNow();
-      const secrets = await hydrateCloudSecrets();
-      if (secrets) {
-        emit({
-          ...persistedState,
-          localApiKeys: { ...(persistedState.localApiKeys ?? {}), ...secrets },
-        });
-      }
+      await sztabActions.refreshCloudSecrets();
     }
   },
 
@@ -425,23 +506,23 @@ export const sztabActions = {
     const user = await signInCloudWithEmail(email, password);
     emit(undefined, {
       cloudStatus: { signedIn: true, userEmail: user.email, mode: 'cloud' },
-      lastMessage: `Signed in as ${user.email || 'cloud user'}. Syncing…`,
+      lastMessage: `Signed in as ${user.email || 'cloud user'}. Syncing & loading cloud secrets…`,
     });
     await sztabActions.pullCloudNow();
-    const secrets = await hydrateCloudSecrets();
-    if (secrets) {
-      emit({
-        ...persistedState,
-        localApiKeys: { ...(persistedState.localApiKeys ?? {}), ...secrets },
+    const loaded = await sztabActions.refreshCloudSecrets();
+    await sztabActions.syncCloudNow();
+    if (loaded.length > 0) {
+      emit(undefined, {
+        lastMessage: `Signed in as ${user.email || 'cloud user'}. Hydrated ${loaded.length} secret(s) from Cloud Vault.`,
       });
     }
-    await sztabActions.syncCloudNow();
   },
 
   async signOutCloud() {
     await signOutCloudSession();
     emit(undefined, {
       cloudStatus: { signedIn: false, mode: 'demo_snapshot' },
+      cloudSecretsLoaded: [],
       lastMessage: 'Signed out of cloud sync (local/demo mode).',
     });
   },

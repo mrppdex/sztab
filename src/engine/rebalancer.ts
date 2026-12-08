@@ -10,6 +10,7 @@ import type {
 } from '../types/sztab.ts';
 import { analyzeCausalEdges, findBusyConflicts } from './interference.ts';
 import { addDaysIso } from './loadForecast.ts';
+import { defaultStartTimeForSlot, getOpenSlotsForDay, LUNCH_MAX_MINUTES } from './slotScheduler.ts';
 
 const TIER_RANK: Record<PriorityTier, number> = {
   primary_peak: 3,
@@ -60,19 +61,28 @@ export function rebalanceForLifeEvent(
         const candidateDates = [1, 2].map((d) => addDaysIso(missed.date, d));
         const movedDate = candidateDates.find((d) => {
           const avail = config.availability.find((a) => a.date === d);
+          const openSlots = getOpenSlotsForDay(avail);
           const countOnDay = updated.filter((s) => s.date === d).length;
-          return avail && (avail.am || avail.pm || avail.evening) && countOnDay < (config.doubleDayAllowed ? 2 : 1);
+          return avail && openSlots.length > 0 && countOnDay < (config.doubleDayAllowed ? 2 : 1);
         });
         if (movedDate) {
           const avail = config.availability.find((a) => a.date === movedDate)!;
-          const slot: TimeSlot = avail.am ? 'am' : avail.pm ? 'pm' : 'evening';
+          const openSlots = getOpenSlotsForDay(avail);
+          const slot: TimeSlot =
+            missed.durationMin > LUNCH_MAX_MINUTES && openSlots.includes('anytime')
+              ? 'anytime'
+              : missed.durationMin > LUNCH_MAX_MINUTES && openSlots.includes('evening')
+                ? 'evening'
+                : openSlots[0] ?? 'evening';
+          const daySessions = updated.filter((s) => s.date === movedDate);
           updated = updated.map((s) =>
             s.id === missed.id
               ? {
                   ...s,
                   date: movedDate,
                   slot,
-                  startTime: slot === 'am' ? '07:00' : slot === 'pm' ? '13:00' : '18:00',
+                  startTime: defaultStartTimeForSlot(slot, daySessions),
+                  durationMin: slot === 'lunch' ? Math.min(s.durationMin, LUNCH_MAX_MINUTES) : s.durationMin,
                   rationale: `${s.rationale} [Re-balanced: Rescheduled missed primary session to ${movedDate}]`,
                   syncStatus: 'modified',
                 }
@@ -133,14 +143,19 @@ export function rebalanceForLifeEvent(
   } else if (event.type === 'gcal_conflict') {
     const conflicts = findBusyConflicts(updated, busyBlocks);
     for (const { session } of conflicts) {
-      const altSlot: TimeSlot = session.slot === 'am' ? 'evening' : 'am';
-      const altStart = altSlot === 'am' ? '06:30' : '18:30';
+      const avail = config.availability.find((a) => a.date === session.date);
+      const openSlots = getOpenSlotsForDay(avail);
+      const altSlot: TimeSlot =
+        openSlots.find((sl) => sl !== session.slot) ??
+        (session.slot === 'lunch' ? 'evening' : 'lunch');
+      const altStart = defaultStartTimeForSlot(altSlot);
       updated = updated.map((s) =>
         s.id === session.id
           ? {
               ...s,
               slot: altSlot,
               startTime: altStart,
+              durationMin: altSlot === 'lunch' ? Math.min(s.durationMin, LUNCH_MAX_MINUTES) : s.durationMin,
               rationale: `${s.rationale} [Re-balanced: Moved to ${altSlot.toUpperCase()} to clear Google Calendar conflict]`,
               syncStatus: 'modified',
             }
@@ -149,7 +164,7 @@ export function rebalanceForLifeEvent(
     }
     explanation =
       conflicts.length > 0
-        ? `Resolved ${conflicts.length} Google Calendar busy-block conflict(s) by shifting to open AM/Evening slots.`
+        ? `Resolved ${conflicts.length} Google Calendar busy-block conflict(s) by shifting to open Lunch/Evening/Anytime slots.`
         : 'No Google Calendar conflicts detected.';
   }
 

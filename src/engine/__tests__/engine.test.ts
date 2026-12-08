@@ -6,12 +6,17 @@ import {
   exportToJson,
   exportToMarkdown,
 } from '../exporters.ts';
+import {
+  getIrishBankHoliday,
+  getIrishBankHolidays,
+  isAnytimeDayIso,
+} from '../irishHolidays.ts';
 import { analyzeCausalEdges, validateSessionMove } from '../interference.ts';
 import { computeLoadForecast } from '../loadForecast.ts';
 import { rebalanceForLifeEvent } from '../rebalancer.ts';
 import { generateComplianceAuditReport } from '../reporting.ts';
 import { compareWhatIfScenario, DEFAULT_WHAT_IF_SCENARIOS } from '../whatIf.ts';
-import { createDemoSnapshotState } from '../../integrations/cloudSync.ts';
+import { createDefaultAvailability, createDemoSnapshotState } from '../../integrations/cloudSync.ts';
 import type { SztabSession } from '../../types/sztab.ts';
 
 function makeSession(overrides: Partial<SztabSession>): SztabSession {
@@ -19,8 +24,8 @@ function makeSession(overrides: Partial<SztabSession>): SztabSession {
     id: 'test-1',
     sport: 'biegatak',
     date: '2026-12-07',
-    slot: 'am',
-    startTime: '07:00',
+    slot: 'lunch',
+    startTime: '12:30',
     durationMin: 60,
     title: 'Test Session',
     category: 'easy_run',
@@ -92,12 +97,55 @@ describe('interference engine', () => {
       demo.sessions,
       demo.sessions[0].id,
       '2026-12-09',
-      'am',
+      'lunch',
       demo.busyBlocks,
       '09:30',
     );
     expect(res.busyConflicts.length).toBeGreaterThan(0);
     expect(res.isSafe).toBe(false);
+  });
+});
+
+describe('Irish Bank Holidays & availability windows', () => {
+  it('computes all statutory Irish bank holidays including St. Brigid Day and Easter Monday', () => {
+    const hols2026 = getIrishBankHolidays(2026);
+    const dates = new Set(hols2026.map((h) => h.date));
+    expect(dates.has('2026-01-01')).toBe(true); // New Year's Day
+    expect(dates.has('2026-02-02')).toBe(true); // St. Brigid's Day (1st Mon Feb)
+    expect(dates.has('2026-03-17')).toBe(true); // St. Patrick's Day
+    expect(dates.has('2026-04-06')).toBe(true); // Easter Monday 2026
+    expect(dates.has('2026-05-04')).toBe(true); // May Bank Holiday
+    expect(dates.has('2026-06-01')).toBe(true); // June Bank Holiday
+    expect(dates.has('2026-08-03')).toBe(true); // August Bank Holiday
+    expect(dates.has('2026-10-26')).toBe(true); // October Bank Holiday
+    expect(dates.has('2026-12-25')).toBe(true); // Christmas Day
+    expect(dates.has('2026-12-26')).toBe(true); // St. Stephen's Day (Sat)
+    expect(dates.has('2026-12-28')).toBe(true); // St. Stephen's Day (Observed Mon)
+
+    // 2030: Feb 1 is a Friday -> St. Brigid's Day falls on Friday Feb 1
+    expect(getIrishBankHoliday('2030-02-01')?.name).toBe("St. Brigid's Day");
+  });
+
+  it('treats Irish bank holidays on Mon-Fri as Anytime (same as weekend)', () => {
+    // Week of 2026-03-16: Tue 2026-03-17 is St. Patrick's Day
+    const avail = createDefaultAvailability('2026-03-16');
+    const mon = avail.find((d) => d.date === '2026-03-16')!;
+    const tue = avail.find((d) => d.date === '2026-03-17')!;
+    const sat = avail.find((d) => d.date === '2026-03-21')!;
+
+    expect(mon.lunch).toBe(true);
+    expect(mon.evening).toBe(true);
+    expect(mon.anytime).toBe(false);
+
+    expect(tue.isIrishBankHoliday).toBe(true);
+    expect(tue.holidayName).toBe("St. Patrick's Day");
+    expect(tue.anytime).toBe(true);
+    expect(tue.lunch).toBe(false);
+    expect(tue.evening).toBe(false);
+    expect(isAnytimeDayIso('2026-03-17')).toBe(true);
+
+    expect(sat.anytime).toBe(true);
+    expect(sat.lunch).toBe(false);
   });
 });
 

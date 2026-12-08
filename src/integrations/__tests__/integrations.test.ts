@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createDemoSnapshotState,
+  hydrateCloudSecrets,
+  normalizeSztabState,
   pullSztabFromCloud,
+  saveCloudSecrets,
   syncSztabToCloud,
 } from '../cloudSync.ts';
 import {
@@ -171,5 +174,76 @@ describe('Cloud Sync API protocol', () => {
       '/api/sync/state/sztab',
       expect.objectContaining({ credentials: 'same-origin' }),
     );
+  });
+
+  it('hydrates DeepSeek & Intervals.icu credentials from Cloud Vault with BiegaTak athleteId fallback', async () => {
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url === '/api/sync/secrets?mode=decrypt') {
+        return {
+          ok: true,
+          json: async () => ({
+            secrets: {
+              deepseek_api_key: 'sk-cloud-deepseek',
+              intervals_api_key: 'iv-cloud-key',
+            },
+          }),
+        };
+      }
+      if (url === '/api/sync/state/biegatak') {
+        return {
+          ok: true,
+          json: async () => ({
+            state: { runtimeConfig: { athleteId: 'i99887' } },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const secrets = await hydrateCloudSecrets({
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+
+    expect(secrets?.deepseek).toBe('sk-cloud-deepseek');
+    expect(secrets?.intervalsApiKey).toBe('iv-cloud-key');
+    expect(secrets?.intervalsAthleteId).toBe('i99887');
+
+    const putFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true }),
+    });
+    const saveRes = await saveCloudSecrets(
+      { deepseek: 'sk-new', intervalsAthleteId: 'i99887', intervalsApiKey: 'iv-new' },
+      {
+        fetchImpl: putFetch as unknown as typeof fetch,
+        getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+      },
+    );
+    expect(saveRes.ok).toBe(true);
+    expect(saveRes.savedKeys).toContain('intervals_athlete_id');
+  });
+
+  it('migrates legacy am/pm availability and sessions to lunch/evening/anytime', () => {
+    const legacy = {
+      ...createDemoSnapshotState('2026-03-16'),
+      config: {
+        ...createDemoSnapshotState('2026-03-16').config,
+        availability: [
+          { date: '2026-03-16', am: true, pm: false, evening: true, maxHours: 2 },
+          { date: '2026-03-17', am: true, pm: true, evening: true, maxHours: 2 }, // St. Patrick's Day
+          { date: '2026-03-18', am: true, pm: false, evening: true, maxHours: 2 },
+          { date: '2026-03-19', am: true, pm: false, evening: true, maxHours: 2 },
+          { date: '2026-03-20', am: true, pm: false, evening: true, maxHours: 2 },
+          { date: '2026-03-21', am: true, pm: true, evening: false, maxHours: 3 },
+          { date: '2026-03-22', am: true, pm: true, evening: false, maxHours: 3 },
+        ] as any,
+      },
+    };
+    const migrated = normalizeSztabState(legacy);
+    expect(migrated.config.availability[0].lunch).toBe(true);
+    expect(migrated.config.availability[0].anytime).toBe(false);
+    expect(migrated.config.availability[1].isIrishBankHoliday).toBe(true);
+    expect(migrated.config.availability[1].anytime).toBe(true);
   });
 });
