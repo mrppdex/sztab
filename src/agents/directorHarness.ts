@@ -356,7 +356,7 @@ async function callAiDirector(
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        max_tokens: 8192,
+        max_tokens: 393216,
       };
       // deepseek-chat supports json_object response_format; deepseek-reasoner does not always allow temperature/response_format
       if (!model.includes('reasoner')) {
@@ -370,7 +370,7 @@ async function callAiDirector(
           Authorization: `Bearer ${key}`,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.timeout(180_000),
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');

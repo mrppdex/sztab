@@ -197,6 +197,10 @@ describe('domain adapters & director round-table', () => {
       mockFetch as unknown as typeof fetch,
     );
 
+    const reqInit = mockFetch.mock.calls[0]?.[1] as RequestInit;
+    const reqBody = JSON.parse(String(reqInit.body));
+    expect(reqBody.max_tokens).toBe(393216);
+
     expect(proposal.aiUsed).toBe(true);
     expect(proposal.aiModelUsed).toBe('deepseek-chat');
     expect(proposal.summary).toContain('AI Director scheduled');
