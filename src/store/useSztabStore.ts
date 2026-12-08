@@ -52,6 +52,7 @@ import type {
 export interface SztabStoreSnapshot {
   config: OrchestrationConfig;
   sessions: SztabSession[];
+  activeSessions: SztabSession[];
   stagedProposal: OrchestrationProposal | null;
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
@@ -85,23 +86,27 @@ function buildDerived(
     gcalTokenExpiresAt: number | null;
   },
 ): SztabStoreSnapshot {
-  const edges = analyzeCausalEdges(persisted.sessions);
+  const activeSessions = persisted.stagedProposal
+    ? persisted.stagedProposal.proposedSessions
+    : persisted.sessions;
+  const edges = analyzeCausalEdges(activeSessions);
   const forecast = computeLoadForecast(
     persisted.historicalLoad,
-    persisted.sessions,
+    activeSessions,
     persisted.config.weekStartIso,
   );
-  const systemTotals = summarizeSystemTotals(persisted.sessions);
+  const systemTotals = summarizeSystemTotals(activeSessions);
   const report = generateComplianceAuditReport(
-    persisted.sessions,
+    activeSessions,
     persisted.config,
     forecast,
   );
-  const busyConflicts = findBusyConflicts(persisted.sessions, persisted.busyBlocks);
+  const busyConflicts = findBusyConflicts(activeSessions, persisted.busyBlocks);
 
   return {
     config: persisted.config,
     sessions: persisted.sessions,
+    activeSessions,
     stagedProposal: persisted.stagedProposal,
     busyBlocks: persisted.busyBlocks,
     historicalLoad: persisted.historicalLoad,
@@ -408,7 +413,7 @@ export const sztabActions = {
   discardStagedProposal() {
     emit(
       { ...persistedState, stagedProposal: null },
-      { lastMessage: 'Staged proposal discarded.' },
+      { lastMessage: 'Staged proposal rejected — previous committed calendar restored.' },
     );
   },
 
@@ -418,8 +423,13 @@ export const sztabActions = {
     targetSlot: TimeSlot,
     targetStartTime?: string,
   ) {
+    const staged = persistedState.stagedProposal;
+    const isStagedSession =
+      Boolean(staged) && staged!.proposedSessions.some((s) => s.id === sessionId);
+
+    const sourceSessions = isStagedSession ? staged!.proposedSessions : persistedState.sessions;
     const result = validateSessionMove(
-      persistedState.sessions,
+      sourceSessions,
       sessionId,
       targetDate,
       targetSlot,
@@ -429,10 +439,25 @@ export const sztabActions = {
     const msg = result.isSafe
       ? 'Session rescheduled cleanly (0 critical interferences).'
       : `Rescheduled with ${result.criticalEdges.length} critical interference(s) and ${result.busyConflicts.length} calendar conflict(s).`;
-    emit(
-      { ...persistedState, sessions: result.updatedSessions },
-      { lastMessage: msg },
-    );
+
+    if (isStagedSession && staged) {
+      emit(
+        {
+          ...persistedState,
+          stagedProposal: {
+            ...staged,
+            proposedSessions: result.updatedSessions,
+            edges: result.edges,
+          },
+        },
+        { lastMessage: msg },
+      );
+    } else {
+      emit(
+        { ...persistedState, sessions: result.updatedSessions },
+        { lastMessage: msg },
+      );
+    }
     return result;
   },
 

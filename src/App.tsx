@@ -86,14 +86,14 @@ export default function App() {
 
   const gcalDiff: GCalSyncDiff = useMemo(
     () => ({
-      toCreate: store.sessions.filter((s) => !s.gcalEventId),
-      toUpdate: store.sessions.filter(
+      toCreate: store.activeSessions.filter((s) => !s.gcalEventId),
+      toUpdate: store.activeSessions.filter(
         (s) => Boolean(s.gcalEventId) && s.syncStatus !== 'synced',
       ),
       toDeleteIds: [],
       conflicts: store.busyConflicts,
     }),
-    [store.sessions, store.busyConflicts],
+    [store.activeSessions, store.busyConflicts],
   );
 
   const activeWhatIf =
@@ -112,7 +112,7 @@ export default function App() {
 
   const handleRunRoundTable = async () => {
     await store.runRoundTable();
-    setActiveTab('roundtable');
+    setActiveTab('calendar');
   };
 
   const handleUpdateConfig = (patch: Partial<OrchestrationConfig>) => {
@@ -301,6 +301,11 @@ export default function App() {
                 >
                   <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{tab.label}</span>
+                  {tab.id === 'calendar' && store.stagedProposal && (
+                    <span className="rounded-full bg-emerald-500 px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-white">
+                      Review
+                    </span>
+                  )}
                   {tab.id === 'roundtable' && store.stagedProposal && (
                     <span className="rounded-full bg-sky-500 px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-white">
                       Staged
@@ -372,7 +377,7 @@ export default function App() {
           <div role="tabpanel" aria-labelledby="tab-calendar">
             <UnifiedCalendar
               weekStartIso={store.config.weekStartIso}
-              sessions={store.sessions}
+              sessions={store.activeSessions}
               edges={store.edges}
               busyBlocks={store.busyBlocks}
               availability={store.config.availability}
@@ -381,7 +386,11 @@ export default function App() {
               gcalConnected={Boolean(store.gcalAccessToken)}
               gcalClientIdConfigured={Boolean(store.localApiKeys?.gcalClientId)}
               gcalLastSyncAt={store.gcalLastSyncAt}
+              stagedProposal={store.stagedProposal}
               onMoveSession={(id, date, slot) => store.moveSession(id, date, slot)}
+              onApproveProposal={() => void store.approveStagedProposal()}
+              onDiscardProposal={() => store.discardStagedProposal()}
+              onViewNegotiation={() => setActiveTab('roundtable')}
               onConnectGCal={async () => {
                 setGcalSyncing(true);
                 try {
@@ -412,7 +421,7 @@ export default function App() {
                 }
               }}
               onDownloadIcs={() => {
-                const ics = exportToIcs(store.sessions);
+                const ics = exportToIcs(store.activeSessions);
                 const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -428,13 +437,14 @@ export default function App() {
         {activeTab === 'roundtable' && (
           <div role="tabpanel" aria-labelledby="tab-roundtable">
             <AgentRoundTable
-              sessions={store.sessions}
+              sessions={store.activeSessions}
               weekDates={weekDates}
               stagedProposal={store.stagedProposal}
               isNegotiating={store.isOrchestrating}
               onRunRoundTable={() => void store.runRoundTable()}
               onApproveProposal={() => void store.approveStagedProposal()}
               onDiscardProposal={() => store.discardStagedProposal()}
+              onReviewInCalendar={() => setActiveTab('calendar')}
               onLifeHappened={(ev) => {
                 store.triggerLifeHappened(ev);
               }}
@@ -446,7 +456,7 @@ export default function App() {
           <div role="tabpanel" aria-labelledby="tab-telemetry">
             <TelemetryLab
               config={store.config}
-              sessions={store.sessions}
+              sessions={store.activeSessions}
               edges={store.edges}
               loadForecast={store.forecast}
               scenarios={DEFAULT_WHAT_IF_SCENARIOS}
@@ -466,15 +476,15 @@ export default function App() {
           <div role="tabpanel" aria-labelledby="tab-reports">
             <ReportsCenter
               report={store.report}
-              sessions={store.sessions}
-              onExportMarkdown={() => exportToMarkdown(store.sessions, store.report)}
-              onExportIcs={() => exportToIcs(store.sessions)}
+              sessions={store.activeSessions}
+              onExportMarkdown={() => exportToMarkdown(store.activeSessions, store.report)}
+              onExportIcs={() => exportToIcs(store.activeSessions)}
               onExportJson={() =>
-                exportToJson(store.sessions, store.config, store.report)
+                exportToJson(store.activeSessions, store.config, store.report)
               }
-              onExportCsv={() => exportToCsv(store.sessions)}
+              onExportCsv={() => exportToCsv(store.activeSessions)}
               onExportIntervalsSteps={() =>
-                exportToIntervalsIcu(store.sessions).textSummary ||
+                exportToIntervalsIcu(store.activeSessions).textSummary ||
                 'No BiegaTak running sessions in current plan.'
               }
             />

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Calendar as CalendarIcon,
   CalendarPlus,
+  Check,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -13,6 +15,7 @@ import {
   Link2Off,
   RefreshCw,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -20,6 +23,7 @@ import type {
   CausalEdge,
   DayAvailability,
   GCalSyncDiff,
+  OrchestrationProposal,
   SztabSession,
   TimeSlot,
 } from '../types/sztab';
@@ -43,7 +47,11 @@ interface UnifiedCalendarProps {
   gcalConnected?: boolean;
   gcalClientIdConfigured?: boolean;
   gcalLastSyncAt?: string;
+  stagedProposal?: OrchestrationProposal | null;
   onMoveSession: (sessionId: string, newDate: string, newSlot: TimeSlot) => void;
+  onApproveProposal?: () => void;
+  onDiscardProposal?: () => void;
+  onViewNegotiation?: () => void;
   onConnectGCal?: () => void;
   onDisconnectGCal?: () => void;
   onReadGCalBusy: () => void;
@@ -97,7 +105,11 @@ export function UnifiedCalendar({
   gcalConnected = false,
   gcalClientIdConfigured = false,
   gcalLastSyncAt,
+  stagedProposal,
   onMoveSession,
+  onApproveProposal,
+  onDiscardProposal,
+  onViewNegotiation,
   onConnectGCal,
   onDisconnectGCal,
   onReadGCalBusy,
@@ -231,6 +243,80 @@ export function UnifiedCalendar({
 
   return (
     <div className="space-y-4">
+      {/* Staged Proposal Review Banner */}
+      {stagedProposal && (
+        <section
+          role="region"
+          aria-label="Staged plan review"
+          className="sztab-card p-4 border-sky-500/45 bg-sky-500/8 space-y-2.5"
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {stagedProposal.aiUsed ? (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono-num text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    AI Orchestrated · {stagedProposal.aiModelUsed ?? stagedProposal.modeUsed}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono-num text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                    <Bot className="h-3 w-3" aria-hidden="true" />
+                    Staged Proposal · Review
+                  </span>
+                )}
+                <h2 className="text-sm font-bold text-[var(--text-primary)]">
+                  Proposed Plan Ready for Review
+                </h2>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {stagedProposal.summary}
+              </p>
+              {stagedProposal.aiFallbackReason && !stagedProposal.aiUsed && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Fallback notice: {stagedProposal.aiFallbackReason}
+                </p>
+              )}
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Calendar below previews the staged plan. You can drag sessions to adjust before accepting, or reject to restore your previous schedule.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onViewNegotiation && (
+                <button
+                  type="button"
+                  onClick={onViewNegotiation}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                >
+                  <Bot className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Negotiation Trail</span>
+                </button>
+              )}
+              {onDiscardProposal && (
+                <button
+                  type="button"
+                  onClick={onDiscardProposal}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Reject &amp; Restore</span>
+                </button>
+              )}
+              {onApproveProposal && (
+                <button
+                  type="button"
+                  onClick={onApproveProposal}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 cursor-pointer"
+                >
+                  <Check className="h-4 w-4" aria-hidden="true" />
+                  <span>Accept &amp; Push Plan</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Calendar Toolbar */}
       <div className="sztab-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">

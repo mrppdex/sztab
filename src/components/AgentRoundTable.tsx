@@ -34,6 +34,7 @@ interface AgentRoundTableProps {
   onRunRoundTable: () => void;
   onApproveProposal: () => void;
   onDiscardProposal: () => void;
+  onReviewInCalendar?: () => void;
   onLifeHappened: (event: LifeHappenedEvent) => void;
 }
 
@@ -140,6 +141,7 @@ export function AgentRoundTable({
   onRunRoundTable,
   onApproveProposal,
   onDiscardProposal,
+  onReviewInCalendar,
   onLifeHappened,
 }: AgentRoundTableProps) {
   const [lifeType, setLifeType] = useState<LifeHappenedEvent['type']>('high_fatigue');
@@ -192,6 +194,15 @@ export function AgentRoundTable({
 
           {stagedProposal && (
             <>
+              {onReviewInCalendar && (
+                <button
+                  type="button"
+                  onClick={onReviewInCalendar}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/12 px-3.5 py-2.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                >
+                  <span>Review in Calendar</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onDiscardProposal}

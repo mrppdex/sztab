@@ -15,7 +15,7 @@ import {
   requestGoogleCalendarToken,
   syncPlanToGoogleCalendar,
 } from '../googleCalendar.ts';
-import { sztabActions } from '../../store/useSztabStore.ts';
+import { sztabActions, useSztabStore } from '../../store/useSztabStore.ts';
 
 describe('Google Calendar REST v3 integration', () => {
   it('reads primary busy slots and ensures SZTAB calendar', async () => {
@@ -126,6 +126,44 @@ describe('useSztabStore actions', () => {
     await sztabActions.approveStagedProposal();
     const comp = sztabActions.runWhatIf();
     expect(comp.scenarioId).toBe('run-peak-no-climb');
+  });
+
+  it('previews staged proposal in activeSessions, allows moving staged sessions, and restores committed sessions on reject', async () => {
+    sztabActions.resetToDemo();
+    // Before running round-table, change directive so staged plan differs from demo
+    sztabActions.updateSportDirective('cruxlab', {
+      included: false,
+      priorityTier: 'excluded',
+      maxSessionsPerWeek: 0,
+      maxHoursPerWeek: 0,
+    });
+    const proposal = await sztabActions.runRoundTable();
+    expect(proposal.proposedSessions.some((s) => s.sport === 'cruxlab')).toBe(false);
+
+    // Move first staged session and verify stagedProposal updates without mutating committed sessions
+    const firstStaged = proposal.proposedSessions[0];
+    const moveRes = sztabActions.moveSession(firstStaged.id, firstStaged.date, 'evening', '19:00');
+    expect(moveRes.updatedSessions.find((s) => s.id === firstStaged.id)?.startTime).toBe('19:00');
+
+    // Reject staged proposal -> restores committed demo sessions (which include cruxlab)
+    sztabActions.discardStagedProposal();
+    const reb = sztabActions.triggerLifeHappened({
+      type: 'high_fatigue',
+      date: firstStaged.date,
+      severity: 'mild',
+    });
+    expect(reb.sessions.some((s) => s.sport === 'cruxlab')).toBe(true);
+
+    // Re-run and accept -> commits staged sessions
+    await sztabActions.runRoundTable();
+    await sztabActions.approveStagedProposal();
+    const afterApprove = sztabActions.triggerLifeHappened({
+      type: 'high_fatigue',
+      date: firstStaged.date,
+      severity: 'mild',
+    });
+    expect(afterApprove.sessions.some((s) => s.sport === 'cruxlab')).toBe(false);
+    expect(typeof useSztabStore).toBe('function');
   });
 });
 
