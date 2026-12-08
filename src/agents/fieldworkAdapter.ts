@@ -511,6 +511,7 @@ export async function proposeFieldworkSessions(
             category,
             fieldworkPlanId: String(entry.planId || 'cali'),
             harnessUsed: 'fieldwork-coach-harness',
+            orchestratedBy: 'sztab',
             intensity,
             rpe: entry.capLowerEccentric ? 5 : 6,
             systemLoad: {
@@ -785,6 +786,7 @@ export async function proposeFieldworkSessions(
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
       deepLink: '/strength/index.html',
+      orchestratedBy: 'sztab',
       exercises: validatedLib.exercises,
       exerciseIds: validatedLib.exerciseIds,
       syncStatus: 'staged',

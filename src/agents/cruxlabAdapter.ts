@@ -322,6 +322,7 @@ export async function proposeCruxlabSessions(
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
       deepLink: '/cruxlab/dist/index.html',
+      orchestratedBy: 'sztab',
       exercises: tpl.exercises,
       syncStatus: 'staged',
     };

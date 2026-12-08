@@ -10,8 +10,10 @@ import {
   createDemoSnapshotState,
   hydrateCloudSecrets,
   initCloudIdentity,
+  loadIntervalsPlannedEvents,
   loadLocalSztabState,
   pullSztabFromCloud,
+  readCachedIntervalsPlannedEvents,
   saveCloudSecrets,
   saveLocalSztabState,
   signInCloudWithEmail,
@@ -34,6 +36,7 @@ import type {
   DailyLoadPoint,
   DayAvailability,
   FieldworkSubFocus,
+  IntervalsPlannedEvent,
   LifeHappenedEvent,
   OrchestrationConfig,
   OrchestrationProposal,
@@ -64,6 +67,8 @@ export interface SztabStoreSnapshot {
   whatIfComparisons: WhatIfComparison[];
   gcalAccessToken: string | null;
   gcalLastSyncAt?: string;
+  intervalsEvents: IntervalsPlannedEvent[];
+  intervalsEventsLoading: boolean;
   // Derived telemetry
   edges: CausalEdge[];
   forecast: DailyLoadPoint[];
@@ -84,6 +89,8 @@ function buildDerived(
     whatIfComparisons: WhatIfComparison[];
     gcalAccessToken: string | null;
     gcalTokenExpiresAt: number | null;
+    intervalsEvents: IntervalsPlannedEvent[];
+    intervalsEventsLoading: boolean;
   },
 ): SztabStoreSnapshot {
   const activeSessions = persisted.stagedProposal
@@ -130,6 +137,8 @@ let extrasState = {
   whatIfComparisons: [] as WhatIfComparison[],
   gcalAccessToken: null as string | null,
   gcalTokenExpiresAt: null as number | null,
+  intervalsEvents: readCachedIntervalsPlannedEvents(),
+  intervalsEventsLoading: false,
 };
 
 let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
@@ -393,7 +402,20 @@ export const sztabActions = {
       },
       { skipCloudSync: true, preserveUpdatedAt: true },
     );
+    void sztabActions.refreshIntervalsEvents();
     return loadedKeys;
+  },
+
+  async refreshIntervalsEvents(): Promise<IntervalsPlannedEvent[]> {
+    emit(undefined, { intervalsEventsLoading: true });
+    try {
+      const events = await loadIntervalsPlannedEvents(persistedState.localApiKeys);
+      emit(undefined, { intervalsEvents: events, intervalsEventsLoading: false });
+      return events;
+    } catch {
+      emit(undefined, { intervalsEventsLoading: false });
+      return extrasState.intervalsEvents;
+    }
   },
 
   async saveSecretsToCloud(): Promise<{ ok: boolean; savedKeys: string[]; error?: string }> {
@@ -670,6 +692,8 @@ export const sztabActions = {
     });
     if (user) {
       await hydrateSignedInUser();
+    } else {
+      void sztabActions.refreshIntervalsEvents();
     }
   },
 

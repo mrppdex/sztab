@@ -18,7 +18,12 @@ import type {
   SztabSession,
   TimeSlot,
 } from '../types/sztab.ts';
-import { proposeBiegatakSessions, validateBiegatakWorkoutSteps } from './biegatakAdapter.ts';
+import {
+  buildDefaultBiegatakSteps,
+  computeRunSpecifics,
+  proposeBiegatakSessions,
+  validateBiegatakWorkoutSteps,
+} from './biegatakAdapter.ts';
 import { proposeCruxlabSessions } from './cruxlabAdapter.ts';
 import {
   filterToFieldworkLibrary,
@@ -244,10 +249,21 @@ function sanitizeAiSessions(
       exerciseIds = validated.exerciseIds;
     }
 
+    const category = String(raw.category || draftMatch?.category || 'general').trim().slice(0, 40);
     const intervalsSteps =
-      sport === 'biegatak' && draftMatch?.intervalsSteps
-        ? validateBiegatakWorkoutSteps(draftMatch.intervalsSteps, title).steps
+      sport === 'biegatak'
+        ? validateBiegatakWorkoutSteps(
+            draftMatch?.intervalsSteps && draftMatch.intervalsSteps.length > 0
+              ? draftMatch.intervalsSteps
+              : buildDefaultBiegatakSteps(category, durationMin),
+            title,
+          ).steps
         : draftMatch?.intervalsSteps;
+
+    const runSpecs =
+      sport === 'biegatak'
+        ? computeRunSpecifics(category, durationMin, intervalsSteps ?? [])
+        : null;
 
     built.push({
       id:
@@ -261,9 +277,10 @@ function sanitizeAiSessions(
       durationMin,
       title,
       subtitle: draftMatch?.subtitle ?? `${SPEAKER_LABELS[sport]} · AI Orchestrated`,
-      category: String(raw.category || draftMatch?.category || 'general').trim().slice(0, 40),
+      category,
       fieldworkPlanId: draftMatch?.fieldworkPlanId,
       harnessUsed: draftMatch?.harnessUsed ?? 'director-ai',
+      orchestratedBy: 'sztab',
       intensity,
       rpe,
       systemLoad: {
@@ -276,6 +293,13 @@ function sanitizeAiSessions(
       rationale: String(raw.rationale || 'Orchestrated by SZTAB AI Director.').trim(),
       priorityTier: dir.priorityTier,
       deepLink: SPORT_DEEP_LINKS[sport],
+      ...(runSpecs
+        ? {
+            distanceKm: runSpecs.distanceKm,
+            targetPace: runSpecs.targetPace,
+            targetHrZone: runSpecs.targetHrZone,
+          }
+        : {}),
       intervalsSteps,
       exercises,
       exerciseIds,

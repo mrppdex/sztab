@@ -8,6 +8,7 @@ import {
   buildFieldworkOrchestratedSchedule,
   createDemoSnapshotState,
   hydrateCloudSecrets,
+  loadIntervalsPlannedEvents,
   mergeSztabStates,
   normalizeSztabState,
   pullSztabFromCloud,
@@ -536,5 +537,48 @@ describe('Cloud Sync API protocol', () => {
     expect(putCount).toBe(2);
     expect(mergedCallbackState).not.toBeNull();
     expect(mergedCallbackState.config.availability[1].maxHours).toBe(3.5);
+  });
+
+  it('includes distanceKm, targetPace, targetHrZone in BiegaTak plan, expands CruxLab blocks, and loads all Intervals.icu workouts', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    demo.sessions[0].exercises = [
+      'Warmup Traversing (12m)',
+      'Max Hang 20mm (5x10s)',
+      'Antagonist Push-ups (3x12)',
+    ];
+    const btPlan = buildBiegatakOrchestratedPlan(demo);
+    expect(btPlan.sessions[0].distanceKm).toBeGreaterThan(0);
+    expect(btPlan.sessions[0].targetPace).toBeTruthy();
+    expect(btPlan.sessions[0].targetHrZone).toBeTruthy();
+    expect(btPlan.sessions[0].steps.length).toBeGreaterThan(0);
+
+    const cxSessions = buildCruxlabWeekSessions(demo);
+    expect(cxSessions[0].blocks.length).toBe(3);
+    expect(cxSessions[0].blocks[1].name).toBe('Max Hang 20mm (5x10s)');
+
+    // Create 15 mock Intervals.icu events to verify no 8-item truncation
+    const manyEvents = Array.from({ length: 15 }, (_, idx) => ({
+      id: idx + 1,
+      start_date_local: `2026-12-${String((idx % 28) + 1).padStart(2, '0')}T12:30:00`,
+      category: 'WORKOUT',
+      type: 'Run',
+      name: `Intervals Run #${idx + 1}`,
+      description: '10km @ 4:30/km',
+      workout_doc: { distance: 10000, duration: 2700, steps: [{ text: 'Main', duration: 2700, pace: '4:30/km' }] },
+      paired_activity_id: idx === 0 ? 'act-1' : null,
+    }));
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        events: manyEvents,
+        activities: [{ id: 'act-1', compliance: 96 }],
+      }),
+    });
+    const loaded = await loadIntervalsPlannedEvents({}, mockFetch as unknown as typeof fetch);
+    expect(loaded).toHaveLength(15);
+    expect(loaded[0].distanceKm).toBe(10);
+    expect(loaded[0].compliance).toBe(96);
+    expect(loaded[0].steps?.[0]?.targetPace).toBe('4:30/km');
   });
 });

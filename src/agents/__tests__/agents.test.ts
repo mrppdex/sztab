@@ -591,5 +591,14 @@ describe('domain adapters & director round-table', () => {
     expect(climb).toBeDefined();
     expect(climb?.deepLink).toBe('/cruxlab/dist/index.html');
     expect(climb?.exercises?.length).toBeGreaterThan(0);
+    expect(climb?.orchestratedBy).toBe('sztab');
+
+    const run = offline.proposedSessions.find((s) => s.sport === 'biegatak');
+    expect(run).toBeDefined();
+    expect(run?.distanceKm).toBeGreaterThan(0);
+    expect(run?.targetPace).toBeTruthy();
+    expect(run?.targetHrZone).toBeTruthy();
+    expect(run?.intervalsSteps?.length).toBeGreaterThan(0);
+    expect(run?.orchestratedBy).toBe('sztab');
   });
 });

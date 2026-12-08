@@ -401,6 +401,9 @@ export default function App() {
               gcalLastSyncAt={store.gcalLastSyncAt}
               stagedProposal={store.stagedProposal}
               isNegotiating={store.isOrchestrating}
+              intervalsEvents={store.intervalsEvents}
+              intervalsEventsLoading={store.intervalsEventsLoading}
+              onRefreshIntervalsEvents={() => void store.refreshIntervalsEvents()}
               onMoveSession={(id, date, slot) => store.moveSession(id, date, slot)}
               onApproveProposal={() => void store.approveStagedProposal()}
               onDiscardProposal={() => store.discardStagedProposal()}

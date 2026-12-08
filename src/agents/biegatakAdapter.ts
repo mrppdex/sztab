@@ -221,6 +221,91 @@ export function validateBiegatakWorkoutSteps(
   return { steps: sanitized, warnings };
 }
 
+export function buildDefaultBiegatakSteps(
+  category: string,
+  durationMin: number,
+  profile: BiegatakCoachProfile = DEFAULT_BIEGATAK_PROFILE,
+): IntervalsWorkoutStep[] {
+  return buildSteps(category, durationMin, profile);
+}
+
+function parsePaceMinPerKm(paceStr?: string): number | null {
+  if (!paceStr) return null;
+  const m = paceStr.match(/(\d+):(\d{2})/);
+  if (!m) return null;
+  const min = Number(m[1]);
+  const sec = Number(m[2]);
+  if (!Number.isFinite(min) || !Number.isFinite(sec)) return null;
+  const val = min + sec / 60;
+  return val >= 2.5 && val <= 10 ? val : null;
+}
+
+export function computeRunSpecifics(
+  category: string,
+  durationMin: number,
+  steps: IntervalsWorkoutStep[] = [],
+  thresholdPaceMps = DEFAULT_BIEGATAK_PROFILE.physiology.thresholdPaceMps,
+): { distanceKm: number; targetPace: string; targetHrZone: string } {
+  const workStep = steps.find((s) => s.type === 'work') ?? steps[0];
+  const anyPaceStep = steps.find((s) => Boolean(s.targetPace));
+  const anyHrStep = steps.find((s) => Boolean(s.targetHrZone));
+
+  const thrMinPerKm = 1000 / Math.max(2.0, thresholdPaceMps) / 60;
+  const defaultPaceMin =
+    category === 'intervals' || category === 'vo2max'
+      ? thrMinPerKm * 0.91
+      : category === 'threshold' || category === 'tempo'
+        ? thrMinPerKm
+        : category === 'long_run'
+          ? thrMinPerKm * 1.18
+          : category === 'recovery'
+            ? thrMinPerKm * 1.32
+            : thrMinPerKm * 1.24;
+
+  const workPaceMin = parsePaceMinPerKm(workStep?.targetPace || anyPaceStep?.targetPace) ?? defaultPaceMin;
+  const easyPaceMin = thrMinPerKm * 1.24;
+
+  let distanceKm = 0;
+  if (steps.length > 0) {
+    let totalStepSec = 0;
+    for (const st of steps) {
+      totalStepSec += st.durationSec;
+      const stepPaceMin =
+        parsePaceMinPerKm(st.targetPace) ??
+        (st.type === 'work' ? workPaceMin : easyPaceMin);
+      distanceKm += (st.durationSec / 60) / stepPaceMin;
+    }
+    if (totalStepSec > 0 && Math.abs(totalStepSec / 60 - durationMin) > 5) {
+      distanceKm = distanceKm * (durationMin / (totalStepSec / 60));
+    }
+  } else {
+    distanceKm = durationMin / defaultPaceMin;
+  }
+
+  const fmtPace = (minPerKm: number) => {
+    const totalSec = Math.round(minPerKm * 60);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}/km`;
+  };
+
+  const targetPace = workStep?.targetPace || anyPaceStep?.targetPace || fmtPace(defaultPaceMin);
+  const targetHrZone =
+    workStep?.targetHrZone ||
+    anyHrStep?.targetHrZone ||
+    (category === 'intervals' || category === 'vo2max'
+      ? '95-102% LTHR'
+      : category === 'threshold' || category === 'tempo'
+        ? '94-100% LTHR'
+        : '72-88% LTHR');
+
+  return {
+    distanceKm: Math.max(1, Number(distanceKm.toFixed(1))),
+    targetPace,
+    targetHrZone,
+  };
+}
+
 function buildSteps(
   category: string,
   durationMin: number,
@@ -414,6 +499,7 @@ Return ONLY JSON:
         : buildSteps(cat, placement.durationMin, ctx.profile);
       const { steps } = validateBiegatakWorkoutSteps(rawSteps, String(raw.title || cat), ctx.profile);
       const tss = Math.max(25, Math.round(placement.durationMin * (intensity === 'high' ? 1.45 : intensity === 'moderate' ? 1.1 : 0.85)));
+      const specs = computeRunSpecifics(cat, placement.durationMin, steps, ctx.profile.physiology.thresholdPaceMps);
 
       const baseSession: SztabSession = {
         id: `sz-run-${placement.date}-${cat}-${idx}`,
@@ -426,6 +512,7 @@ Return ONLY JSON:
         subtitle: `BiegaTak Coach Harness · ${ctx.memories.length} memories`,
         category: cat,
         harnessUsed: 'biegatak-coach-harness',
+        orchestratedBy: 'sztab',
         intensity,
         rpe: Math.max(3, Math.min(9, Math.round(Number(raw.rpe) || 6))),
         systemLoad: {
@@ -438,16 +525,35 @@ Return ONLY JSON:
         rationale: String(raw.rationale || 'BiegaTak Coach Agent session.').trim(),
         priorityTier: dir.priorityTier,
         deepLink: '/biegatak/dist/index.html',
+        distanceKm: specs.distanceKm,
+        targetPace: specs.targetPace,
+        targetHrZone: specs.targetHrZone,
         intervalsSteps: steps,
         syncStatus: 'staged',
       };
       const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
+      const scaledSpecs = computeRunSpecifics(cat, scaled.durationMin, steps, ctx.profile.physiology.thresholdPaceMps);
+      scaled.distanceKm = scaledSpecs.distanceKm;
       sessions.push(scaled);
       allScheduled.push(scaled);
     }
 
     if (sessions.length === 0) return null;
-    sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek);
+    sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => {
+      const sp = computeRunSpecifics(
+        s.category,
+        s.durationMin,
+        s.intervalsSteps ?? [],
+        ctx.profile.physiology.thresholdPaceMps,
+      );
+      return {
+        ...s,
+        distanceKm: sp.distanceKm,
+        targetPace: sp.targetPace,
+        targetHrZone: sp.targetHrZone,
+        orchestratedBy: 'sztab',
+      };
+    });
     const usedMin = sessions.reduce((sum, s) => sum + s.durationMin, 0);
     return {
       sessions,
@@ -860,29 +966,53 @@ export async function proposeBiegatakSessions(
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
       deepLink: '/biegatak/dist/index.html',
+      orchestratedBy: 'sztab',
       intervalsSteps: steps,
       syncStatus: 'staged',
     };
 
     const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
-    scaled.intervalsSteps = validateBiegatakWorkoutSteps(
+    const scaledSteps = validateBiegatakWorkoutSteps(
       buildSteps(tpl.category, scaled.durationMin, loadedCtx.profile),
       tpl.title,
       loadedCtx.profile,
     ).steps;
+    const scaledSpecs = computeRunSpecifics(
+      tpl.category,
+      scaled.durationMin,
+      scaledSteps,
+      loadedCtx.profile.physiology.thresholdPaceMps,
+    );
+    scaled.intervalsSteps = scaledSteps;
+    scaled.distanceKm = scaledSpecs.distanceKm;
+    scaled.targetPace = scaledSpecs.targetPace;
+    scaled.targetHrZone = scaledSpecs.targetHrZone;
 
     sessions.push(scaled);
     allScheduled.push(scaled);
   }
 
-  sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => ({
-    ...s,
-    intervalsSteps: validateBiegatakWorkoutSteps(
+  sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => {
+    const nextSteps = validateBiegatakWorkoutSteps(
       buildSteps(s.category, s.durationMin, loadedCtx.profile),
       s.title,
       loadedCtx.profile,
-    ).steps,
-  }));
+    ).steps;
+    const sp = computeRunSpecifics(
+      s.category,
+      s.durationMin,
+      nextSteps,
+      loadedCtx.profile.physiology.thresholdPaceMps,
+    );
+    return {
+      ...s,
+      orchestratedBy: 'sztab',
+      intervalsSteps: nextSteps,
+      distanceKm: sp.distanceKm,
+      targetPace: sp.targetPace,
+      targetHrZone: sp.targetHrZone,
+    };
+  });
   const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
 
   return {

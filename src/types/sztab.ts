@@ -53,6 +53,10 @@ export interface SztabSession {
   rationale: string;
   priorityTier: PriorityTier;
   deepLink: string;
+  distanceKm?: number;
+  targetPace?: string;
+  targetHrZone?: string;
+  orchestratedBy?: 'sztab';
   intervalsSteps?: IntervalsWorkoutStep[];
   exercises?: string[];
   exerciseIds?: string[];
@@ -246,6 +250,28 @@ export interface OrchestrationProposal {
   aiModelUsed?: string;
   aiLatencyMs?: number;
   aiFallbackReason?: string;
+}
+
+export interface IntervalsPlannedEvent {
+  id: string;
+  startDateLocal: string;
+  date: string; // YYYY-MM-DD
+  category: string;
+  type?: string | null;
+  name: string;
+  description?: string | null;
+  pairedActivityId?: string | null;
+  distanceKm?: number | null;
+  durationMin?: number | null;
+  target?: string | null;
+  compliance?: number | null;
+  steps?: Array<{
+    label: string;
+    durationSec?: number;
+    distanceM?: number;
+    targetPace?: string;
+    targetHrZone?: string;
+  }>;
 }
 
 export interface SztabPersistedState {

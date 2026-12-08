@@ -12,6 +12,7 @@ import type {
   CloudSyncStatus,
   DailyLoadPoint,
   DayAvailability,
+  IntervalsPlannedEvent,
   OrchestrationConfig,
   SztabPersistedState,
   SztabSession,
@@ -25,6 +26,8 @@ export const BIEGATAK_MIRROR_KEY = 'biegatak_orchestrated_plan_v1';
 export const FIELDWORK_MIRROR_KEY = 'fieldwork_orchestrated_schedule_v1';
 export const CRUXLAB_MIRROR_KEY = 'cruxlab_orchestrated_plan_v1';
 export const BIEGATAK_COACH_STORE_KEY = 'biegatak.snapshotCoachStore.v1';
+export const BIEGATAK_INTERVALS_EVENTS_CACHE_KEY = 'biegatak.intervalsEventsCache.v1';
+export const BIEGATAK_RUNTIME_CONFIG_KEY = 'biegatak.runtimeConfig.v1';
 export const FIELDWORK_ADAPTIVE_KEY = 'fieldwork.adaptive.v2';
 export const CRUXLAB_STORE_KEY = 'cruxlab_climbing_store_v1';
 
@@ -182,10 +185,14 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       rationale: 'Primary peak Tuesday lunch lactate threshold stimulus (55m fits 45–60m window).',
       priorityTier: 'primary_peak',
       deepLink: '/biegatak/dist/index.html',
+      distanceKm: 11.4,
+      targetPace: '4:15/km',
+      targetHrZone: '94-100% LTHR',
+      orchestratedBy: 'sztab',
       intervalsSteps: [
-        { type: 'warmup', durationSec: 900, targetPace: '5:25/km', targetHrZone: 'Z2', description: 'Warmup + 3 strides' },
-        { type: 'work', durationSec: 1200, targetPace: '4:15/km', targetHrZone: 'Z4', description: '20m Threshold @ 4:15/km' },
-        { type: 'cooldown', durationSec: 600, targetPace: '5:35/km', targetHrZone: 'Z1-Z2', description: 'Easy cooldown' },
+        { type: 'warmup', durationSec: 900, targetHrZone: '72-86% LTHR', description: 'Warmup + 3 strides' },
+        { type: 'work', durationSec: 1200, targetPace: '4:15/km', description: '20m Threshold @ 4:15/km' },
+        { type: 'cooldown', durationSec: 600, targetHrZone: '68-84% LTHR', description: 'Easy cooldown' },
       ],
       syncStatus: 'synced',
     },
@@ -236,6 +243,16 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       rationale: 'Mid-week lunch aerobic power touchpoint spaced 48h from threshold.',
       priorityTier: 'primary_peak',
       deepLink: '/biegatak/dist/index.html',
+      distanceKm: 10.6,
+      targetPace: '3:52/km',
+      targetHrZone: '95-102% LTHR',
+      orchestratedBy: 'sztab',
+      intervalsSteps: [
+        { type: 'warmup', durationSec: 720, targetHrZone: '72-86% LTHR', description: 'Easy warmup + drills' },
+        { type: 'work', durationSec: 900, targetPace: '3:52/km', description: '5x3m VO2max @ 3:52/km' },
+        { type: 'rest', durationSec: 480, targetHrZone: '68-80% LTHR', description: '2m easy jog recoveries' },
+        { type: 'cooldown', durationSec: 600, targetHrZone: '68-84% LTHR', description: 'Easy cooldown' },
+      ],
       syncStatus: 'synced',
     },
     {
@@ -285,6 +302,15 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       rationale: 'Sunday anytime endurance anchor with controlled aerobic finish.',
       priorityTier: 'primary_peak',
       deepLink: '/biegatak/dist/index.html',
+      distanceKm: 17.6,
+      targetPace: '5:20/km',
+      targetHrZone: '72-88% LTHR',
+      orchestratedBy: 'sztab',
+      intervalsSteps: [
+        { type: 'warmup', durationSec: 900, targetHrZone: '70-82% LTHR', description: 'Easy aerobic settle-in' },
+        { type: 'work', durationSec: 4200, targetHrZone: '74-88% LTHR', description: 'Steady aerobic endurance' },
+        { type: 'cooldown', durationSec: 600, targetHrZone: '68-80% LTHR', description: 'Relaxed finish' },
+      ],
       syncStatus: 'synced',
     },
   ];
@@ -402,10 +428,48 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
             ? s.startTime
             : '18:30'
           : s.startTime || '09:00';
+    const fallbackPace =
+      s.sport === 'biegatak'
+        ? s.category === 'intervals' || s.category === 'vo2max'
+          ? '3:55/km'
+          : s.category === 'threshold' || s.category === 'tempo'
+            ? '4:15/km'
+            : '5:20/km'
+        : undefined;
+    const fallbackDistanceKm =
+      s.sport === 'biegatak'
+        ? Number(
+            (
+              s.durationMin /
+              (s.category === 'intervals' || s.category === 'vo2max'
+                ? 4.2
+                : s.category === 'threshold' || s.category === 'tempo'
+                  ? 4.4
+                  : 5.3)
+            ).toFixed(1),
+          )
+        : undefined;
+    const firstPaceStep = s.intervalsSteps?.find((st) => Boolean(st.targetPace));
+    const firstHrStep = s.intervalsSteps?.find((st) => Boolean(st.targetHrZone));
+
     return {
       ...s,
       slot,
       startTime,
+      orchestratedBy: s.orchestratedBy ?? 'sztab',
+      ...(s.sport === 'biegatak'
+        ? {
+            distanceKm:
+              typeof s.distanceKm === 'number' && Number.isFinite(s.distanceKm)
+                ? s.distanceKm
+                : fallbackDistanceKm,
+            targetPace: s.targetPace || firstPaceStep?.targetPace || fallbackPace,
+            targetHrZone:
+              s.targetHrZone ||
+              firstHrStep?.targetHrZone ||
+              (s.intensity === 'high' ? '94-100% LTHR' : '72-88% LTHR'),
+          }
+        : {}),
       deepLink: resolveSportDeepLink(s.sport, s.deepLink),
     };
   });
@@ -501,7 +565,14 @@ export function buildBiegatakOrchestratedPlan(state: SztabPersistedState) {
       }));
       const estPaceMinPerKm =
         s.category === 'threshold' ? 4.4 : s.category === 'intervals' ? 4.2 : 5.3;
-      const distanceKm = Number((s.durationMin / estPaceMinPerKm).toFixed(1));
+      const distanceKm =
+        typeof s.distanceKm === 'number' && Number.isFinite(s.distanceKm) && s.distanceKm > 0
+          ? s.distanceKm
+          : Number((s.durationMin / estPaceMinPerKm).toFixed(1));
+      const targetPace =
+        s.targetPace || s.intervalsSteps?.find((st) => Boolean(st.targetPace))?.targetPace;
+      const targetHrZone =
+        s.targetHrZone || s.intervalsSteps?.find((st) => Boolean(st.targetHrZone))?.targetHrZone;
       return {
         id: s.id,
         date: s.date,
@@ -512,6 +583,9 @@ export function buildBiegatakOrchestratedPlan(state: SztabPersistedState) {
         distanceKm,
         intensity: (s.intensity === 'max' ? 'high' : s.intensity) as 'low' | 'moderate' | 'high',
         description: s.rationale,
+        orchestratedBy: 'sztab' as const,
+        ...(targetPace ? { targetPace } : {}),
+        ...(targetHrZone ? { targetHrZone } : {}),
         steps:
           steps.length > 0
             ? steps
@@ -519,8 +593,8 @@ export function buildBiegatakOrchestratedPlan(state: SztabPersistedState) {
                 {
                   label: s.title,
                   durationMin: s.durationMin,
-                  targetType: 'hr' as const,
-                  targetValue: s.intensity === 'high' ? 'Z4' : 'Z2',
+                  targetType: (targetPace ? 'pace' : 'hr') as 'pace' | 'hr',
+                  targetValue: targetPace || targetHrZone || (s.intensity === 'high' ? '94-100% LTHR' : '72-88% LTHR'),
                   notes: s.rationale,
                 },
               ],
@@ -604,16 +678,26 @@ export function buildCruxlabWeekSessions(state: SztabPersistedState) {
       targetRpe: s.rpe,
       estimatedSrpe: s.durationMin * s.rpe,
       estimatedFingerLoad: s.systemLoad.tendon_pulley,
-      blocks: [
-        {
-          id: `${s.id}-blk-1`,
-          name: s.title,
-          durationMin: s.durationMin,
-          targetRpe: s.rpe,
-          instructions: s.rationale,
-          studyIds: [],
-        },
-      ],
+      blocks:
+        Array.isArray(s.exercises) && s.exercises.length > 0
+          ? s.exercises.map((ex, bIdx) => ({
+              id: `${s.id}-blk-${bIdx + 1}`,
+              name: ex,
+              durationMin: Math.max(5, Math.round(s.durationMin / s.exercises!.length)),
+              targetRpe: s.rpe,
+              instructions: bIdx === 0 ? s.rationale : ex,
+              studyIds: [],
+            }))
+          : [
+              {
+                id: `${s.id}-blk-1`,
+                name: s.title,
+                durationMin: s.durationMin,
+                targetRpe: s.rpe,
+                instructions: s.rationale,
+                studyIds: [],
+              },
+            ],
       safetyNotes: [s.rationale],
       studyIds: [],
       completed: Boolean(s.completed),
@@ -1325,4 +1409,206 @@ export async function pullSztabFromCloud(
       },
     };
   }
+}
+
+const PLANNED_CATEGORIES = new Set(['WORKOUT', 'RACE_A', 'RACE_B', 'RACE_C', 'TARGET']);
+
+function normalizeRawIntervalsEvents(
+  rawEvents: any[],
+  complianceByActivityId: Record<string, number> = {},
+): IntervalsPlannedEvent[] {
+  if (!Array.isArray(rawEvents)) return [];
+  const out: IntervalsPlannedEvent[] = [];
+  for (const ev of rawEvents) {
+    if (!ev || typeof ev !== 'object') continue;
+    const cat = String(ev.category || '').toUpperCase();
+    if (!PLANNED_CATEGORIES.has(cat)) continue;
+    const startDateLocal = String(ev.start_date_local || ev.startDateLocal || '');
+    const date = startDateLocal.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+
+    const doc = ev.workout_doc && typeof ev.workout_doc === 'object' ? ev.workout_doc : null;
+    const distMeters = Number(doc?.distance ?? ev.distance ?? 0);
+    const durSec = Number(doc?.duration ?? ev.moving_time ?? ev.duration ?? 0);
+    const pairedId = ev.paired_activity_id ? String(ev.paired_activity_id) : null;
+    const rawComp =
+      ev.compliance ?? (pairedId ? complianceByActivityId[pairedId] : undefined);
+    const compliance =
+      typeof rawComp === 'number' && Number.isFinite(rawComp)
+        ? Math.round(rawComp)
+        : null;
+
+    const steps = Array.isArray(doc?.steps)
+      ? doc.steps.slice(0, 16).map((st: any) => ({
+          label: String(st?.text || st?.name || st?.description || 'Step').trim(),
+          durationSec:
+            typeof st?.duration === 'number' && Number.isFinite(st.duration)
+              ? Math.round(st.duration)
+              : undefined,
+          distanceM:
+            typeof st?.distance === 'number' && Number.isFinite(st.distance)
+              ? Math.round(st.distance)
+              : undefined,
+          targetPace: st?.pace ? String(st.pace) : undefined,
+          targetHrZone: st?.hr ? String(st.hr) : undefined,
+        }))
+      : undefined;
+
+    out.push({
+      id: String(ev.id ?? `${date}-${ev.name || cat}`),
+      startDateLocal,
+      date,
+      category: cat,
+      type: ev.type ? String(ev.type) : null,
+      name: String(ev.name || cat).trim(),
+      description: ev.description ? String(ev.description) : doc?.description ? String(doc.description) : null,
+      pairedActivityId: pairedId,
+      distanceKm:
+        Number.isFinite(distMeters) && distMeters > 0
+          ? Number((distMeters / 1000).toFixed(1))
+          : null,
+      durationMin:
+        Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec / 60) : null,
+      target: ev.target ? String(ev.target) : null,
+      compliance,
+      steps,
+    });
+  }
+  out.sort((a, b) => a.startDateLocal.localeCompare(b.startDateLocal));
+  return out;
+}
+
+export function readCachedIntervalsPlannedEvents(): IntervalsPlannedEvent[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(BIEGATAK_INTERVALS_EVENTS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as {
+      events?: any[];
+      complianceByActivityId?: Record<string, number>;
+    };
+    return normalizeRawIntervalsEvents(
+      parsed?.events ?? [],
+      parsed?.complianceByActivityId ?? {},
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function loadIntervalsPlannedEvents(
+  localApiKeys?: SztabPersistedState['localApiKeys'],
+  fetchImpl: typeof fetch = fetch,
+): Promise<IntervalsPlannedEvent[]> {
+  const cached = readCachedIntervalsPlannedEvents();
+
+  let backendToken = '';
+  let backendUrl = '/biegatak-api';
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const rawCfg = window.localStorage.getItem(BIEGATAK_RUNTIME_CONFIG_KEY);
+      if (rawCfg) {
+        const cfg = JSON.parse(rawCfg) as { backendToken?: string; backendUrl?: string };
+        backendToken = String(cfg?.backendToken || '').trim();
+        if (cfg?.backendUrl && typeof cfg.backendUrl === 'string' && cfg.backendUrl.trim()) {
+          backendUrl = cfg.backendUrl.trim().replace(/\/+$/, '');
+        }
+      }
+    } catch {
+      // Ignore runtime config errors
+    }
+  }
+
+  // 1. Try BiegaTak overview endpoint (same-origin /biegatak-api or configured backend)
+  try {
+    const res = await fetchImpl(`${backendUrl}/api/overview`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(backendToken ? { Authorization: `Bearer ${backendToken}` } : {}),
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const data = (await res.json().catch(() => null)) as {
+        events?: any[];
+        activities?: Array<{ id?: string; compliance?: number | null }>;
+      } | null;
+      if (Array.isArray(data?.events) && data.events.length > 0) {
+        const complianceMap: Record<string, number> = {};
+        for (const a of data.activities ?? []) {
+          if (a?.id && typeof a.compliance === 'number') {
+            complianceMap[String(a.id)] = a.compliance;
+          }
+        }
+        const normalized = normalizeRawIntervalsEvents(data.events, complianceMap);
+        if (typeof window !== 'undefined' && window.localStorage) {
+          try {
+            window.localStorage.setItem(
+              BIEGATAK_INTERVALS_EVENTS_CACHE_KEY,
+              JSON.stringify({
+                updatedAt: new Date().toISOString(),
+                events: data.events,
+                complianceByActivityId: complianceMap,
+              }),
+            );
+          } catch {
+            // Ignore quota errors
+          }
+        }
+        return normalized;
+      }
+    }
+  } catch {
+    // Fall through to direct Intervals.icu API / cache
+  }
+
+  // 2. Fallback: direct Intervals.icu API when athlete ID + API key are in Cloud Vault
+  const athleteId = localApiKeys?.intervalsAthleteId?.trim();
+  const apiKey = localApiKeys?.intervalsApiKey?.trim();
+  if (athleteId && apiKey) {
+    try {
+      const now = Date.now();
+      const oldest = new Date(now - 90 * 86400 * 1000).toISOString().slice(0, 10);
+      const newest = new Date(now + 60 * 86400 * 1000).toISOString().slice(0, 10);
+      const basic = typeof btoa === 'function' ? btoa(`API_KEY:${apiKey}`) : '';
+      const res = await fetchImpl(
+        `https://intervals.icu/api/v1/athlete/${encodeURIComponent(athleteId)}/events?oldest=${oldest}&newest=${newest}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(basic ? { Authorization: `Basic ${basic}` } : {}),
+          },
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+      if (res.ok) {
+        const rawEvents = (await res.json().catch(() => null)) as any[] | null;
+        if (Array.isArray(rawEvents)) {
+          const normalized = normalizeRawIntervalsEvents(rawEvents);
+          if (typeof window !== 'undefined' && window.localStorage) {
+            try {
+              window.localStorage.setItem(
+                BIEGATAK_INTERVALS_EVENTS_CACHE_KEY,
+                JSON.stringify({
+                  updatedAt: new Date().toISOString(),
+                  events: rawEvents,
+                  complianceByActivityId: {},
+                }),
+              );
+            } catch {
+              // Ignore quota errors
+            }
+          }
+          return normalized;
+        }
+      }
+    } catch {
+      // Fall back to cached events
+    }
+  }
+
+  return cached;
 }

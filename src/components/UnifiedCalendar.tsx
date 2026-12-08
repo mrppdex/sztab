@@ -25,6 +25,7 @@ import type {
   CausalEdge,
   DayAvailability,
   GCalSyncDiff,
+  IntervalsPlannedEvent,
   OrchestrationProposal,
   SztabSession,
   TimeSlot,
@@ -53,6 +54,9 @@ interface UnifiedCalendarProps {
   gcalLastSyncAt?: string;
   stagedProposal?: OrchestrationProposal | null;
   isNegotiating?: boolean;
+  intervalsEvents?: IntervalsPlannedEvent[];
+  intervalsEventsLoading?: boolean;
+  onRefreshIntervalsEvents?: () => void;
   onMoveSession: (sessionId: string, newDate: string, newSlot: TimeSlot) => void;
   onApproveProposal?: () => void;
   onDiscardProposal?: () => void;
@@ -91,6 +95,14 @@ function addDaysIso(iso: string, days: number): string {
   const d = new Date(`${iso}T12:00:00`);
   d.setDate(d.getDate() + days);
   return d.toISOString().slice(0, 10);
+}
+
+function getLocalTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function getArcStroke(edge: CausalEdge): string {
@@ -164,6 +176,9 @@ export function UnifiedCalendar({
   gcalLastSyncAt,
   stagedProposal,
   isNegotiating = false,
+  intervalsEvents = [],
+  intervalsEventsLoading = false,
+  onRefreshIntervalsEvents,
   onMoveSession,
   onApproveProposal,
   onDiscardProposal,
@@ -185,6 +200,8 @@ export function UnifiedCalendar({
   const [showGcalPanel, setShowGcalPanel] = useState(false);
   const [revisionText, setRevisionText] = useState('');
   const [copiedOrigin, setCopiedOrigin] = useState(false);
+  const [intervalsFilter, setIntervalsFilter] = useState<'upcoming' | 'all' | 'completed'>('upcoming');
+  const [expandedIntervalsId, setExpandedIntervalsId] = useState<string | null>(null);
 
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
@@ -284,6 +301,125 @@ export function UnifiedCalendar({
   const synergyCount = edges.filter((e) => e.kind === 'synergy').length;
 
   const conflictSessionIds = new Set(gcalDiff.conflicts.map((c) => c.session.id));
+  const todayIso = getLocalTodayIso();
+
+  const todaySztabSessions = useMemo(
+    () => sessions.filter((s) => s.date === todayIso),
+    [sessions, todayIso],
+  );
+  const todayIntervalsEvents = useMemo(
+    () =>
+      intervalsEvents.filter(
+        (ev) =>
+          ev.date === todayIso &&
+          !todaySztabSessions.some((s) => s.sport === 'biegatak' && s.date === ev.date),
+      ),
+    [intervalsEvents, todayIso, todaySztabSessions],
+  );
+  const nextUpcomingSztab = useMemo(
+    () =>
+      [...sessions]
+        .filter((s) => s.date >= todayIso)
+        .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`))[0] ??
+      null,
+    [sessions, todayIso],
+  );
+
+  const mergedIntervalsList = useMemo(() => {
+    type MergedWorkout = {
+      id: string;
+      date: string;
+      title: string;
+      categoryLabel: string;
+      distanceKm?: number | null;
+      durationMin?: number | null;
+      target?: string | null;
+      description?: string | null;
+      compliance?: number | null;
+      pairedActivityId?: string | null;
+      isSztab: boolean;
+      steps?: Array<{ label: string; durationSec?: number; distanceM?: number; targetPace?: string; targetHrZone?: string }>;
+      sztabSession?: SztabSession;
+    };
+
+    const byDate = new Map<string, MergedWorkout[]>();
+    for (const ev of intervalsEvents) {
+      const item: MergedWorkout = {
+        id: ev.id,
+        date: ev.date,
+        title: ev.name,
+        categoryLabel: ev.type || ev.category,
+        distanceKm: ev.distanceKm,
+        durationMin: ev.durationMin,
+        target: ev.target,
+        description: ev.description,
+        compliance: ev.compliance,
+        pairedActivityId: ev.pairedActivityId,
+        isSztab: false,
+        steps: ev.steps,
+      };
+      const arr = byDate.get(ev.date) ?? [];
+      arr.push(item);
+      byDate.set(ev.date, arr);
+    }
+
+    for (const s of sessions) {
+      if (s.sport !== 'biegatak') continue;
+      const szItem: MergedWorkout = {
+        id: s.id,
+        date: s.date,
+        title: s.title,
+        categoryLabel: formatCategoryLabel(s.category),
+        distanceKm: s.distanceKm ?? null,
+        durationMin: s.durationMin,
+        target: [s.targetPace, s.targetHrZone].filter(Boolean).join(' · ') || null,
+        description: s.rationale,
+        compliance: null,
+        pairedActivityId: null,
+        isSztab: true,
+        steps: s.intervalsSteps?.map((st) => ({
+          label: st.description || st.type,
+          durationSec: st.durationSec,
+          targetPace: st.targetPace,
+          targetHrZone: st.targetHrZone,
+        })),
+        sztabSession: s,
+      };
+      const existing = byDate.get(s.date);
+      if (existing && existing.length > 0 && !existing[0].pairedActivityId) {
+        existing[0] = {
+          ...existing[0],
+          title: szItem.title,
+          categoryLabel: szItem.categoryLabel,
+          distanceKm: szItem.distanceKm ?? existing[0].distanceKm,
+          durationMin: szItem.durationMin ?? existing[0].durationMin,
+          target: szItem.target || existing[0].target,
+          description: szItem.description || existing[0].description,
+          isSztab: true,
+          steps: szItem.steps?.length ? szItem.steps : existing[0].steps,
+          sztabSession: s,
+        };
+      } else {
+        byDate.set(s.date, [...(existing ?? []), szItem]);
+      }
+    }
+
+    return Array.from(byDate.values())
+      .flat()
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [intervalsEvents, sessions]);
+
+  const filteredIntervalsList = useMemo(() => {
+    if (intervalsFilter === 'upcoming') {
+      return mergedIntervalsList.filter((w) => w.date >= todayIso && !w.pairedActivityId);
+    }
+    if (intervalsFilter === 'completed') {
+      return mergedIntervalsList
+        .filter((w) => Boolean(w.pairedActivityId) || w.compliance != null)
+        .sort((a, b) => b.date.localeCompare(a.date));
+    }
+    return mergedIntervalsList;
+  }, [mergedIntervalsList, intervalsFilter, todayIso]);
 
   // 4-week mesocycle projection for Month view
   const mesocycleWeeks = useMemo(() => {
@@ -416,6 +552,114 @@ export function UnifiedCalendar({
           )}
         </section>
       )}
+
+      {/* Today's Planned Sessions Spotlight */}
+      <section
+        aria-label="Planned Today"
+        className="sztab-card p-3.5 border-amber-500/35 bg-amber-500/5 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+              SZTAB · Today ({todayIso})
+            </span>
+            <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+              Today&apos;s Planned Training
+            </h2>
+          </div>
+          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+            {todaySztabSessions.length + todayIntervalsEvents.length > 0
+              ? `${todaySztabSessions.length + todayIntervalsEvents.length} session(s) today`
+              : nextUpcomingSztab
+                ? `Rest / Open today · Next: ${nextUpcomingSztab.date} (${nextUpcomingSztab.title})`
+                : 'No sessions scheduled today'}
+          </span>
+        </div>
+
+        {(todaySztabSessions.length > 0 || todayIntervalsEvents.length > 0) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {todaySztabSessions.map((s) => {
+              const meta = SPORT_META[s.sport];
+              return (
+                <button
+                  key={`today-${s.id}`}
+                  type="button"
+                  onClick={() => setInspectedSession(s)}
+                  className="text-left rounded-xl border bg-[var(--bg-surface)] p-3 hover:shadow-sm transition-all cursor-pointer space-y-1.5"
+                  style={{
+                    borderColor: meta.borderVar,
+                    borderLeftWidth: '4px',
+                    borderLeftColor: meta.accentVar,
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${meta.badgeClass}`}>
+                        {meta.name}
+                      </span>
+                      <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono-num text-[9px] font-bold uppercase text-amber-700 dark:text-amber-300">
+                        SZTAB
+                      </span>
+                    </div>
+                    <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                      {s.startTime} · {formatMinutes(s.durationMin)}
+                    </span>
+                  </div>
+                  <div className="text-xs font-bold text-[var(--text-primary)]">{s.title}</div>
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                    <span className="rounded bg-[var(--bg-surface-elevated)] px-1.5 py-0.5">
+                      {formatCategoryLabel(s.category)}
+                    </span>
+                    {s.sport === 'biegatak' && s.distanceKm ? (
+                      <span className="rounded bg-amber-500/12 px-1.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                        {s.distanceKm} km
+                      </span>
+                    ) : null}
+                    {s.targetPace && (
+                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
+                        {s.targetPace}
+                      </span>
+                    )}
+                    {s.targetHrZone && (
+                      <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+                        {s.targetHrZone}
+                      </span>
+                    )}
+                    {s.exercises && s.exercises.length > 0 && (
+                      <span className="truncate text-[var(--text-muted)]">
+                        {s.exercises.slice(0, 2).join(' · ')}
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+
+            {todayIntervalsEvents.map((ev) => (
+              <div
+                key={`today-icu-${ev.id}`}
+                className="rounded-xl border border-amber-500/35 bg-[var(--bg-surface)] p-3 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="rounded border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300">
+                    Intervals.icu
+                  </span>
+                  <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                    {ev.durationMin ? `${ev.durationMin}m` : ev.category}
+                    {ev.distanceKm ? ` · ${ev.distanceKm} km` : ''}
+                  </span>
+                </div>
+                <div className="text-xs font-bold text-[var(--text-primary)]">{ev.name}</div>
+                {ev.description && (
+                  <p className="text-[11px] text-[var(--text-secondary)] line-clamp-2">
+                    {ev.description}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Calendar Toolbar */}
       <div className="sztab-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -946,13 +1190,21 @@ export function UnifiedCalendar({
                               }}
                             >
                               <div className="flex items-center justify-between gap-1">
-                                <span
-                                  className="text-[10px] font-bold uppercase tracking-wide"
-                                  style={{ color: meta.accentVar }}
-                                >
-                                  {meta.shortName}
-                                </span>
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span
+                                    className="text-[10px] font-bold uppercase tracking-wide"
+                                    style={{ color: meta.accentVar }}
+                                  >
+                                    {meta.shortName}
+                                  </span>
+                                  <span
+                                    title="Session scheduled by SZTAB"
+                                    className="rounded-full border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.2 font-mono-num text-[8px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300"
+                                  >
+                                    SZTAB
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
                                   <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
                                     {session.startTime}
                                   </span>
@@ -965,6 +1217,27 @@ export function UnifiedCalendar({
 
                               <div className="mt-0.5 text-xs font-semibold leading-tight text-[var(--text-primary)] line-clamp-2">
                                 {session.title}
+                              </div>
+
+                              <div className="mt-1 flex flex-wrap items-center gap-1 text-[9px] font-mono-num text-[var(--text-secondary)]">
+                                <span className="rounded bg-[var(--bg-surface-elevated)] px-1 py-0.5">
+                                  {formatCategoryLabel(session.category)}
+                                </span>
+                                {session.sport === 'biegatak' && session.distanceKm ? (
+                                  <span className="rounded bg-amber-500/12 px-1 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                                    {session.distanceKm} km
+                                  </span>
+                                ) : null}
+                                {session.sport === 'biegatak' && (session.targetPace || session.targetHrZone) ? (
+                                  <span className="rounded bg-sky-500/12 px-1 py-0.5 text-sky-700 dark:text-sky-300">
+                                    {session.targetPace || session.targetHrZone}
+                                  </span>
+                                ) : null}
+                                {session.sport !== 'biegatak' && session.exercises && session.exercises.length > 0 ? (
+                                  <span className="truncate text-[var(--text-muted)]">
+                                    {session.exercises.length} {session.sport === 'cruxlab' ? 'drills' : 'ex'}
+                                  </span>
+                                ) : null}
                               </div>
 
                               <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px] font-mono-num">
@@ -1102,10 +1375,11 @@ export function UnifiedCalendar({
               >
                 <div className="min-w-0 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`rounded border px-2 py-0.5 text-[11px] font-bold ${sportMeta.badgeClass}`}
-                    >
+                    <span className={`rounded border px-2 py-0.5 text-[11px] font-bold ${sportMeta.badgeClass}`}>
                       {sportMeta.name}
+                    </span>
+                    <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                      SZTAB
                     </span>
                     <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)]">
                       {TIER_LABELS[inspectedSession.priorityTier].label}
@@ -1172,18 +1446,25 @@ export function UnifiedCalendar({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
                     <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                      Duration
+                      Duration {inspectedSession.sport === 'biegatak' && inspectedSession.distanceKm ? '· Distance' : ''}
                     </div>
                     <div className="mt-0.5 font-mono-num text-base font-bold text-[var(--text-primary)]">
                       {formatMinutes(inspectedSession.durationMin)}
+                      {inspectedSession.sport === 'biegatak' && inspectedSession.distanceKm
+                        ? ` · ${inspectedSession.distanceKm} km`
+                        : ''}
                     </div>
                   </div>
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
                     <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                      Total Load
+                      {inspectedSession.sport === 'biegatak' && (inspectedSession.targetPace || inspectedSession.targetHrZone)
+                        ? 'Target Pace / HR'
+                        : 'Total Load'}
                     </div>
-                    <div className="mt-0.5 font-mono-num text-base font-bold text-[var(--text-primary)]">
-                      {inspectedSession.systemLoad.totalTss} TSS
+                    <div className="mt-0.5 font-mono-num text-sm font-bold text-[var(--text-primary)]">
+                      {inspectedSession.sport === 'biegatak' && (inspectedSession.targetPace || inspectedSession.targetHrZone)
+                        ? [inspectedSession.targetPace, inspectedSession.targetHrZone].filter(Boolean).join(' · ')
+                        : `${inspectedSession.systemLoad.totalTss} TSS`}
                     </div>
                   </div>
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
@@ -1495,6 +1776,175 @@ export function UnifiedCalendar({
           );
         })()}
       </dialog>
+
+      {/* Intervals.icu Planned Workouts & Compliance (All workouts + SZTAB tag) */}
+      <section className="sztab-card p-4 space-y-3" aria-label="Intervals.icu Planned Workouts and Compliance">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">
+              Intervals.icu Planned Workouts &amp; Compliance
+            </h2>
+            <p className="text-xs text-[var(--text-muted)]">
+              All scheduled Intervals.icu workouts merged with SZTAB running prescriptions. Click any workout to inspect distance, pace, and steps.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                {
+                  id: 'upcoming',
+                  label: `Today & Upcoming (${mergedIntervalsList.filter((w) => w.date >= todayIso && !w.pairedActivityId).length})`,
+                },
+                { id: 'all', label: `All (${mergedIntervalsList.length})` },
+                {
+                  id: 'completed',
+                  label: `Completed (${mergedIntervalsList.filter((w) => Boolean(w.pairedActivityId) || w.compliance != null).length})`,
+                },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setIntervalsFilter(f.id)}
+                aria-pressed={intervalsFilter === f.id}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border cursor-pointer ${
+                  intervalsFilter === f.id
+                    ? 'border-[var(--accent-command)] bg-[var(--bg-surface-muted)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+            {onRefreshIntervalsEvents && (
+              <button
+                type="button"
+                onClick={onRefreshIntervalsEvents}
+                disabled={intervalsEventsLoading}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${intervalsEventsLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Refresh</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {filteredIntervalsList.length === 0 ? (
+          <p className="text-xs text-[var(--text-muted)] py-2">
+            No workouts match this filter. Open BiegaTak or configure Intervals.icu keys in Command → Cloud Vault to sync your calendar.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-[26rem] overflow-y-auto pr-1">
+            {filteredIntervalsList.map((w) => {
+              const isExpanded = expandedIntervalsId === w.id;
+              const isToday = w.date === todayIso;
+              return (
+                <div
+                  key={`${w.id}-${w.date}`}
+                  className={`rounded-xl border bg-[var(--bg-surface-elevated)] transition-colors ${
+                    isToday ? 'border-amber-500/55 bg-amber-500/5' : 'border-[var(--border-subtle)]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (w.sztabSession) {
+                        setInspectedSession(w.sztabSession);
+                      } else {
+                        setExpandedIntervalsId(isExpanded ? null : w.id);
+                      }
+                    }}
+                    className="w-full text-left px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+                          {w.date}
+                        </span>
+                        {isToday && (
+                          <span className="rounded-full bg-amber-500 px-1.5 py-0.2 font-mono-num text-[9px] font-bold uppercase text-white">
+                            TODAY
+                          </span>
+                        )}
+                        {w.isSztab && (
+                          <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.2 font-mono-num text-[9px] font-bold uppercase text-amber-700 dark:text-amber-300">
+                            SZTAB
+                          </span>
+                        )}
+                        <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+                          {w.title}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 font-mono-num text-[10px] text-[var(--text-muted)]">
+                        <span>{w.categoryLabel}</span>
+                        {w.distanceKm ? <span>· {w.distanceKm} km</span> : null}
+                        {w.durationMin ? <span>· {w.durationMin}m</span> : null}
+                        {w.target ? <span>· {w.target}</span> : null}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {w.compliance != null ? (
+                        <span
+                          className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
+                            w.compliance >= 88 && w.compliance <= 115
+                              ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {w.compliance}%
+                        </span>
+                      ) : w.pairedActivityId ? (
+                        <span className="rounded-full border border-sky-500/35 bg-sky-500/12 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                          Completed
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                          Planned
+                        </span>
+                      )}
+                    </div>
+                  </button>
+
+                  {isExpanded && !w.sztabSession && (
+                    <div className="border-t border-[var(--border-subtle)] px-3 py-2.5 text-xs space-y-2 bg-[var(--bg-surface)] rounded-b-xl">
+                      {w.description && (
+                        <p className="text-[var(--text-secondary)] whitespace-pre-wrap">
+                          {w.description}
+                        </p>
+                      )}
+                      {w.steps && w.steps.length > 0 && (
+                        <ol className="space-y-1">
+                          {w.steps.map((st, idx) => (
+                            <li
+                              key={idx}
+                              className="flex items-center justify-between gap-2 font-mono-num text-[11px] text-[var(--text-primary)]"
+                            >
+                              <span>
+                                {idx + 1}. {st.label}
+                              </span>
+                              <span className="text-[var(--text-muted)]">
+                                {st.durationSec ? formatStepDuration(st.durationSec) : ''}
+                                {st.distanceM ? ` · ${(st.distanceM / 1000).toFixed(2)} km` : ''}
+                                {st.targetPace ? ` · ${st.targetPace}` : ''}
+                                {st.targetHrZone ? ` · ${st.targetHrZone}` : ''}
+                              </span>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
