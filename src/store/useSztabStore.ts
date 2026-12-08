@@ -12,12 +12,14 @@ import {
   initCloudIdentity,
   loadIntervalsPlannedEvents,
   loadLocalSztabState,
+  mergeDirectorMemoryBanks,
   pullSztabFromCloud,
   readCachedIntervalsPlannedEvents,
   saveCloudSecrets,
   saveLocalSztabState,
   signInCloudWithEmail,
   signOutCloudSession,
+  syncCrossCoachMemories,
   syncSztabToCloud,
   writeCrossAppLocalMirrors,
 } from '../integrations/cloudSync.ts';
@@ -35,6 +37,9 @@ import type {
   ComplianceAuditReport,
   DailyLoadPoint,
   DayAvailability,
+  DirectorMemoryCategory,
+  DirectorMemoryItem,
+  DirectorMemorySource,
   FieldworkSubFocus,
   IntervalsPlannedEvent,
   LifeHappenedEvent,
@@ -59,6 +64,8 @@ export interface SztabStoreSnapshot {
   stagedProposal: OrchestrationProposal | null;
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
+  directorMemories: DirectorMemoryItem[];
+  memoriesSyncing: boolean;
   localApiKeys: SztabPersistedState['localApiKeys'];
   cloudSecretsLoaded: string[];
   cloudStatus: CloudSyncStatus;
@@ -91,6 +98,7 @@ function buildDerived(
     gcalTokenExpiresAt: number | null;
     intervalsEvents: IntervalsPlannedEvent[];
     intervalsEventsLoading: boolean;
+    memoriesSyncing: boolean;
   },
 ): SztabStoreSnapshot {
   const activeSessions = persisted.stagedProposal
@@ -117,6 +125,7 @@ function buildDerived(
     stagedProposal: persisted.stagedProposal,
     busyBlocks: persisted.busyBlocks,
     historicalLoad: persisted.historicalLoad,
+    directorMemories: persisted.directorMemories ?? [],
     localApiKeys: persisted.localApiKeys ?? {},
     ...extras,
     gcalLastSyncAt: persisted.gcalLastSyncAt,
@@ -139,6 +148,7 @@ let extrasState = {
   gcalTokenExpiresAt: null as number | null,
   intervalsEvents: readCachedIntervalsPlannedEvents(),
   intervalsEventsLoading: false,
+  memoriesSyncing: false,
 };
 
 let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
@@ -353,6 +363,103 @@ export const sztabActions = {
     });
   },
 
+  addDirectorMemory(input: {
+    fact: string;
+    category: DirectorMemoryCategory;
+    source?: DirectorMemorySource;
+    pinned?: boolean;
+  }) {
+    const fact = input.fact.trim();
+    if (!fact) return;
+    const nowIso = new Date().toISOString();
+    const item: DirectorMemoryItem = {
+      id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      source: input.source ?? 'athlete',
+      category: input.category,
+      fact,
+      pinned: Boolean(input.pinned),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const nextMemories = mergeDirectorMemoryBanks(
+      persistedState.directorMemories,
+      [item],
+      persistedState.deletedMemoryIds ?? {},
+    );
+    emit(
+      { ...persistedState, directorMemories: nextMemories },
+      { lastMessage: 'Saved fact to AI Director Memory Bank.' },
+    );
+  },
+
+  updateDirectorMemory(
+    id: string,
+    patch: Partial<Pick<DirectorMemoryItem, 'fact' | 'category' | 'pinned'>>,
+  ) {
+    const nowIso = new Date().toISOString();
+    const nextMemories = (persistedState.directorMemories ?? []).map((m) =>
+      m.id === id
+        ? {
+            ...m,
+            ...(patch.fact !== undefined ? { fact: patch.fact.trim() } : {}),
+            ...(patch.category !== undefined ? { category: patch.category } : {}),
+            ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+            updatedAt: nowIso,
+          }
+        : m,
+    );
+    emit({ ...persistedState, directorMemories: nextMemories });
+  },
+
+  deleteDirectorMemory(id: string) {
+    const target = (persistedState.directorMemories ?? []).find((m) => m.id === id);
+    const nowMs = Date.now();
+    const nextDeleted: Record<string, number> = {
+      ...(persistedState.deletedMemoryIds ?? {}),
+      [id]: nowMs,
+      ...(target?.externalKey ? { [target.externalKey]: nowMs } : {}),
+    };
+    const nextMemories = (persistedState.directorMemories ?? []).filter((m) => m.id !== id);
+    emit(
+      {
+        ...persistedState,
+        directorMemories: nextMemories,
+        deletedMemoryIds: nextDeleted,
+      },
+      { lastMessage: 'Removed item from AI Director Memory Bank.' },
+    );
+  },
+
+  async syncCoachMemories(): Promise<{ addedCount: number; total: number }> {
+    emit(undefined, { memoriesSyncing: true });
+    try {
+      const { memories, addedCount } = await syncCrossCoachMemories(
+        persistedState.directorMemories ?? [],
+        persistedState.deletedMemoryIds ?? {},
+      );
+      const changed =
+        memories.length !== (persistedState.directorMemories ?? []).length || addedCount > 0;
+      if (changed) {
+        emit(
+          { ...persistedState, directorMemories: memories },
+          {
+            memoriesSyncing: false,
+            lastMessage:
+              addedCount > 0
+                ? `Synced ${addedCount} new memory item(s) from BiegaTak, Fieldwork & CruxLab coaches.`
+                : 'Synced AI Director Memory Bank.',
+          },
+        );
+      } else {
+        emit(undefined, { memoriesSyncing: false });
+      }
+      return { addedCount, total: memories.length };
+    } catch {
+      emit(undefined, { memoriesSyncing: false });
+      return { addedCount: 0, total: (persistedState.directorMemories ?? []).length };
+    }
+  },
+
   setLocalApiKey(
     key: 'deepseek' | 'gemini' | 'gcalClientId' | 'intervalsApiKey' | 'intervalsAthleteId',
     value: string,
@@ -465,14 +572,30 @@ export const sztabActions = {
         persistedState.sessions,
         persistedState.busyBlocks,
         persistedState.localApiKeys,
+        fetch,
+        {
+          directorMemories: persistedState.directorMemories ?? [],
+        },
       );
+      const nextMemories =
+        proposal.extractedMemories && proposal.extractedMemories.length > 0
+          ? mergeDirectorMemoryBanks(
+              persistedState.directorMemories,
+              proposal.extractedMemories,
+              persistedState.deletedMemoryIds ?? {},
+            )
+          : persistedState.directorMemories;
       const statusPrefix = proposal.aiUsed
         ? `[AI: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
         : proposal.aiFallbackReason
           ? `[Fallback: ${proposal.aiFallbackReason}] `
           : '';
       emit(
-        { ...persistedState, stagedProposal: proposal },
+        {
+          ...persistedState,
+          stagedProposal: proposal,
+          ...(nextMemories ? { directorMemories: nextMemories } : {}),
+        },
         { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
       );
       return proposal;
@@ -516,15 +639,28 @@ export const sztabActions = {
         {
           previousProposedSessions,
           revisionFeedback: trimmed,
+          directorMemories: persistedState.directorMemories ?? [],
         },
       );
+      const nextMemories =
+        proposal.extractedMemories && proposal.extractedMemories.length > 0
+          ? mergeDirectorMemoryBanks(
+              persistedState.directorMemories,
+              proposal.extractedMemories,
+              persistedState.deletedMemoryIds ?? {},
+            )
+          : persistedState.directorMemories;
       const statusPrefix = proposal.aiUsed
         ? `[AI Revised: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
         : proposal.aiFallbackReason
           ? `[Fallback: ${proposal.aiFallbackReason}] `
           : '';
       emit(
-        { ...persistedState, stagedProposal: proposal },
+        {
+          ...persistedState,
+          stagedProposal: proposal,
+          ...(nextMemories ? { directorMemories: nextMemories } : {}),
+        },
         { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
       );
       return proposal;
@@ -673,6 +809,7 @@ export const sztabActions = {
         try {
           await sztabActions.pullCloudNow();
           await sztabActions.refreshCloudSecrets();
+          void sztabActions.syncCoachMemories();
         } finally {
           cloudSyncInFlight = null;
         }
@@ -694,6 +831,7 @@ export const sztabActions = {
       await hydrateSignedInUser();
     } else {
       void sztabActions.refreshIntervalsEvents();
+      void sztabActions.syncCoachMemories();
     }
   },
 

@@ -12,6 +12,9 @@ import type {
   CloudSyncStatus,
   DailyLoadPoint,
   DayAvailability,
+  DirectorMemoryCategory,
+  DirectorMemoryItem,
+  DirectorMemorySource,
   IntervalsPlannedEvent,
   OrchestrationConfig,
   SztabPersistedState,
@@ -341,6 +344,8 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
     stagedProposal: null,
     busyBlocks,
     historicalLoad,
+    directorMemories: [],
+    deletedMemoryIds: {},
   };
 }
 
@@ -494,6 +499,8 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
     },
     sessions,
     stagedProposal,
+    directorMemories: normalizeDirectorMemories(state.directorMemories),
+    deletedMemoryIds: normalizeDeletedMemoryIds(state.deletedMemoryIds),
   };
 }
 
@@ -887,6 +894,116 @@ export function getStateTimestamp(state: SztabPersistedState | null | undefined)
   );
 }
 
+const VALID_MEM_SOURCES = new Set<DirectorMemorySource>([
+  'athlete',
+  'director',
+  'biegatak',
+  'fieldwork',
+  'cruxlab',
+]);
+
+const VALID_MEM_CATEGORIES = new Set<DirectorMemoryCategory>([
+  'injury',
+  'preference',
+  'physiology',
+  'schedule',
+  'equipment',
+  'goal',
+  'coach_note',
+]);
+
+function normalizeDeletedMemoryIds(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const num = Number(v);
+    if (k && Number.isFinite(num) && num > 0) {
+      out[k] = num;
+    }
+  }
+  return out;
+}
+
+function normalizeDirectorMemories(raw: unknown): DirectorMemoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DirectorMemoryItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const fact = typeof obj.fact === 'string' ? obj.fact.trim() : '';
+    if (!fact) continue;
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `mem-${out.length + 1}`;
+    const source: DirectorMemorySource = VALID_MEM_SOURCES.has(obj.source as DirectorMemorySource)
+      ? (obj.source as DirectorMemorySource)
+      : 'director';
+    const category: DirectorMemoryCategory = VALID_MEM_CATEGORIES.has(obj.category as DirectorMemoryCategory)
+      ? (obj.category as DirectorMemoryCategory)
+      : 'coach_note';
+    const externalKey =
+      typeof obj.externalKey === 'string' && obj.externalKey.trim()
+        ? obj.externalKey.trim()
+        : undefined;
+    const dedupeKey = externalKey || `${source}:${fact.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const nowIso = new Date().toISOString();
+    out.push({
+      id,
+      source,
+      category,
+      fact,
+      pinned: Boolean(obj.pinned),
+      createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : nowIso,
+      updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : nowIso,
+      ...(externalKey ? { externalKey } : {}),
+    });
+  }
+  return out;
+}
+
+function mergeDeletedMemoryIds(
+  localMap?: Record<string, number>,
+  remoteMap?: Record<string, number>,
+): Record<string, number> {
+  const out: Record<string, number> = { ...normalizeDeletedMemoryIds(remoteMap) };
+  for (const [k, ts] of Object.entries(normalizeDeletedMemoryIds(localMap))) {
+    out[k] = Math.max(out[k] ?? 0, ts);
+  }
+  return out;
+}
+
+export function mergeDirectorMemoryBanks(
+  localList: DirectorMemoryItem[] | undefined,
+  remoteList: DirectorMemoryItem[] | undefined,
+  deletedIds: Record<string, number> = {},
+): DirectorMemoryItem[] {
+  const byKey = new Map<string, DirectorMemoryItem>();
+
+  for (const item of [
+    ...normalizeDirectorMemories(remoteList),
+    ...normalizeDirectorMemories(localList),
+  ]) {
+    const tombstoneTs = Math.max(
+      deletedIds[item.id] ?? 0,
+      item.externalKey ? deletedIds[item.externalKey] ?? 0 : 0,
+    );
+    const itemTs = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+    if (tombstoneTs > 0 && tombstoneTs >= itemTs) continue;
+
+    const key = item.externalKey || item.id;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, item);
+      continue;
+    }
+    const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+    byKey.set(key, itemTs >= prevTs ? item : prev);
+  }
+
+  return Array.from(byKey.values()).slice(0, 120);
+}
+
 export function mergeSztabStates(
   local: SztabPersistedState,
   remote: SztabPersistedState | null | undefined,
@@ -897,8 +1014,16 @@ export function mergeSztabStates(
   const localTs = getStateTimestamp(local);
   const remoteTs = getStateTimestamp(remote);
   const primary = remoteTs >= localTs ? remote : local;
+  const mergedDeleted = mergeDeletedMemoryIds(local.deletedMemoryIds, remote.deletedMemoryIds);
+  const mergedMemories = mergeDirectorMemoryBanks(
+    local.directorMemories,
+    remote.directorMemories,
+    mergedDeleted,
+  );
   return {
     ...primary,
+    directorMemories: mergedMemories,
+    deletedMemoryIds: mergedDeleted,
     localApiKeys: local.localApiKeys,
   };
 }
@@ -1357,10 +1482,7 @@ export async function pullSztabFromCloud(
         });
         const localTs = getStateTimestamp(local);
         const remoteTs = getStateTimestamp(normalizedRemote);
-        const merged =
-          remoteTs >= localTs
-            ? normalizedRemote
-            : mergeSztabStates(local, normalizedRemote);
+        const merged = mergeSztabStates(local, normalizedRemote);
         saveLocalSztabState(merged);
         if (merged.lastApprovedAt) {
           writeCrossAppLocalMirrors(merged);
@@ -1749,4 +1871,249 @@ export async function loadIntervalsPlannedEvents(
   }
 
   return cached;
+}
+
+function mapPeerNoteCategory(cat?: string): DirectorMemoryCategory {
+  if (cat === 'injury_caution') return 'injury';
+  if (cat === 'schedule_conflict') return 'schedule';
+  if (cat === 'goal_alignment') return 'goal';
+  return 'coach_note';
+}
+
+function mapBiegatakMemoryCategory(cat?: string): DirectorMemoryCategory {
+  if (cat === 'injury' || cat === 'caution') return 'injury';
+  if (cat === 'physiology' || cat === 'hr' || cat === 'pace') return 'physiology';
+  if (cat === 'preference') return 'preference';
+  if (cat === 'goal') return 'goal';
+  if (cat === 'gear' || cat === 'shoe') return 'equipment';
+  return 'coach_note';
+}
+
+export async function syncCrossCoachMemories(
+  existingMemories: DirectorMemoryItem[] = [],
+  deletedMemoryIds: Record<string, number> = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ memories: DirectorMemoryItem[]; addedCount: number }> {
+  const harvested: DirectorMemoryItem[] = [];
+  const nowIso = new Date().toISOString();
+
+  const pushHarvested = (
+    source: DirectorMemorySource,
+    category: DirectorMemoryCategory,
+    fact: string,
+    externalKey: string,
+    createdAt?: string,
+  ) => {
+    const trimmed = fact.trim();
+    if (!trimmed) return;
+    const tombstone = deletedMemoryIds[externalKey] ?? 0;
+    const itemTs = Date.parse(createdAt || nowIso) || Date.now();
+    if (tombstone > 0 && tombstone >= itemTs) return;
+    harvested.push({
+      id: `mem-${externalKey}`,
+      source,
+      category,
+      fact: trimmed,
+      pinned: false,
+      createdAt: createdAt || nowIso,
+      updatedAt: createdAt || nowIso,
+      externalKey,
+    });
+  };
+
+  let btStore: any = null;
+  let fwAdaptive: any = null;
+  let fwCheckin: any = null;
+  let fwHistory: any[] = [];
+  let cxStore: any = null;
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(BIEGATAK_COACH_STORE_KEY);
+      if (raw) btStore = JSON.parse(raw);
+    } catch {
+      // Ignore parse errors
+    }
+    try {
+      const raw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
+      if (raw) fwAdaptive = JSON.parse(raw);
+    } catch {
+      // Ignore parse errors
+    }
+    try {
+      const raw = window.localStorage.getItem('fieldwork.checkin');
+      if (raw) fwCheckin = JSON.parse(raw);
+    } catch {
+      // Ignore parse errors
+    }
+    try {
+      const raw = window.localStorage.getItem('fieldwork.coachHistory');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) fwHistory = parsed;
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    try {
+      const raw = window.localStorage.getItem(CRUXLAB_STORE_KEY);
+      if (raw) cxStore = JSON.parse(raw);
+    } catch {
+      // Ignore parse errors
+    }
+  }
+
+  // Best-effort cloud fetch to enrich / override stale local caches when signed in
+  const [btCloud, fwCloud, cxCloud, ctxCloud] = await Promise.all([
+    fetchImpl('/api/sync/state/biegatak', { method: 'GET', credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetchImpl('/api/sync/state/fieldwork', { method: 'GET', credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetchImpl('/api/sync/state/cruxlab', { method: 'GET', credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetchImpl('/api/coach/context?app=sztab&days=14', { method: 'GET', credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
+
+  if (btCloud?.state?.coachStore) btStore = btCloud.state.coachStore;
+  if (fwCloud?.state?.adaptive) fwAdaptive = fwCloud.state.adaptive;
+  if (fwCloud?.state?.checkin) fwCheckin = fwCloud.state.checkin;
+  if (Array.isArray(fwCloud?.state?.coachHistory)) fwHistory = fwCloud.state.coachHistory;
+  if (cxCloud?.state && typeof cxCloud.state === 'object') cxStore = cxCloud.state;
+
+  // 1. BiegaTak Coach memories + physiology
+  if (Array.isArray(btStore?.memories)) {
+    for (const m of btStore.memories) {
+      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
+      const key = m.id ? `bt-mem-${m.id}` : `bt-mem-${m.fact.trim().slice(0, 32)}`;
+      pushHarvested(
+        'biegatak',
+        mapBiegatakMemoryCategory(m.category),
+        m.fact.trim(),
+        key,
+        m.createdAt,
+      );
+    }
+  }
+  const phys = btStore?.profile?.physiology;
+  if (phys && (phys.lthr || phys.thresholdPaceMps || btStore?.profile?.vdot)) {
+    const thrSec = phys.thresholdPaceMps ? Math.round(1000 / Number(phys.thresholdPaceMps)) : null;
+    const thrFmt = thrSec
+      ? `${Math.floor(thrSec / 60)}:${String(thrSec % 60).padStart(2, '0')}/km`
+      : null;
+    const parts = [
+      btStore?.profile?.vdot ? `VDOT ${btStore.profile.vdot}` : null,
+      phys.lthr ? `LTHR ${phys.lthr} bpm` : null,
+      phys.easyHrCapPctLthr ? `easy HR cap <=${phys.easyHrCapPctLthr}% LTHR` : null,
+      thrFmt ? `threshold pace ${thrFmt}` : null,
+    ].filter(Boolean);
+    if (parts.length > 0) {
+      pushHarvested('biegatak', 'physiology', `Running physiology: ${parts.join(', ')}.`, 'bt-physiology');
+    }
+  }
+
+  // 2. Fieldwork constraints, soreness & recent coach notes
+  const constraints = fwAdaptive?.profile?.constraints;
+  if (Array.isArray(constraints) && constraints.length > 0) {
+    pushHarvested(
+      'fieldwork',
+      'injury',
+      `Fieldwork protected body-zone constraints: ${constraints.join(', ')}.`,
+      'fw-constraints',
+    );
+  }
+  if (fwCheckin?.soreness && typeof fwCheckin.soreness === 'object') {
+    const sore = Object.entries(fwCheckin.soreness as Record<string, unknown>)
+      .filter(([, lvl]) => Number(lvl) >= 2)
+      .map(([zone, lvl]) => `${zone} (${lvl}/3)`);
+    if (sore.length > 0) {
+      pushHarvested(
+        'fieldwork',
+        'injury',
+        `Recent Fieldwork soreness check-in: ${sore.join(', ')}.`,
+        'fw-soreness',
+      );
+    }
+  }
+  const fwAssistantNotes = fwHistory
+    .filter((h: any) => h?.role === 'assistant' && typeof h?.content === 'string' && h.content.trim().length > 15)
+    .slice(-3);
+  fwAssistantNotes.forEach((h: any, idx: number) => {
+    const key = h.id ? `fw-note-${h.id}` : `fw-note-${idx}-${String(h.content).trim().slice(0, 24)}`;
+    pushHarvested('fieldwork', 'coach_note', String(h.content).trim().slice(0, 260), key, h.createdAt);
+  });
+
+  // 3. CruxLab athlete injury notes, equipment, readiness & coach notes
+  if (typeof cxStore?.athlete?.injuryNotes === 'string' && cxStore.athlete.injuryNotes.trim()) {
+    pushHarvested(
+      'cruxlab',
+      'injury',
+      `Climbing injury / pulley note: ${cxStore.athlete.injuryNotes.trim()}`,
+      'cx-injury',
+    );
+  }
+  if (cxStore?.athlete) {
+    const eq = Array.isArray(cxStore.athlete.equipmentAccess)
+      ? cxStore.athlete.equipmentAccess.join(', ')
+      : '';
+    const disc = cxStore.athlete.primaryDiscipline || '';
+    if (eq || disc) {
+      pushHarvested(
+        'cruxlab',
+        'equipment',
+        `Climbing profile: ${[disc ? `discipline ${disc}` : '', eq ? `equipment: ${eq}` : ''].filter(Boolean).join('; ')}.`,
+        'cx-profile',
+      );
+    }
+  }
+  if (Array.isArray(cxStore?.readinessLogs) && cxStore.readinessLogs.length > 0) {
+    const latest = cxStore.readinessLogs[cxStore.readinessLogs.length - 1];
+    if (latest && (latest.readinessZone === 'amber' || latest.readinessZone === 'red')) {
+      pushHarvested(
+        'cruxlab',
+        'injury',
+        `CruxLab readiness ${String(latest.readinessZone).toUpperCase()} (${latest.score ?? '—'}/100, finger stiffness ${latest.fingerStiffness ?? '—'}/5).`,
+        `cx-readiness-${latest.date || 'latest'}`,
+      );
+    }
+  }
+  if (Array.isArray(cxStore?.coachHistory)) {
+    cxStore.coachHistory
+      .filter((h: any) => h?.role === 'assistant' && typeof h?.content === 'string' && h.content.trim().length > 15)
+      .slice(-3)
+      .forEach((h: any, idx: number) => {
+        const key = h.id ? `cx-note-${h.id}` : `cx-note-${idx}-${String(h.content).trim().slice(0, 24)}`;
+        pushHarvested('cruxlab', 'coach_note', String(h.content).trim().slice(0, 260), key, h.createdAt);
+      });
+  }
+
+  // 4. Cross-app peer notes targeted at SZTAB
+  if (Array.isArray(ctxCloud?.activePeerNotes)) {
+    for (const note of ctxCloud.activePeerNotes) {
+      if (!note || typeof note.message !== 'string' || !note.message.trim()) continue;
+      const fromApp = String(note.from_app || '').toLowerCase();
+      const src: DirectorMemorySource =
+        fromApp === 'biegatak' || fromApp === 'fieldwork' || fromApp === 'cruxlab'
+          ? fromApp
+          : 'director';
+      pushHarvested(
+        src,
+        mapPeerNoteCategory(note.category),
+        note.message.trim(),
+        `peer-${note.id ?? note.dedupe_key ?? note.message.slice(0, 24)}`,
+        note.created_at,
+      );
+    }
+  }
+
+  const prevCount = normalizeDirectorMemories(existingMemories).length;
+  const merged = mergeDirectorMemoryBanks(existingMemories, harvested, deletedMemoryIds);
+  return {
+    memories: merged,
+    addedCount: Math.max(0, merged.length - prevCount),
+  };
 }

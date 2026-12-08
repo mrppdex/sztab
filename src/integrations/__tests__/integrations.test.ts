@@ -13,6 +13,7 @@ import {
   normalizeSztabState,
   pullSztabFromCloud,
   saveCloudSecrets,
+  syncCrossCoachMemories,
   syncSztabToCloud,
   writeCrossAppLocalMirrors,
 } from '../cloudSync.ts';
@@ -621,5 +622,119 @@ describe('Cloud Sync API protocol', () => {
     expect(objLoaded[0].steps?.[0]?.targetHrZone).toBe('72–86% LTHR');
     expect(objLoaded[0].steps?.[1]?.label).toContain('6× (20s Stride @ 3:30–3:45/km');
     expect(JSON.stringify(objLoaded)).not.toContain('[object Object]');
+  });
+
+  it('union-merges directorMemories, honors deletedMemoryIds tombstones, and syncs across all coaches', async () => {
+    const localState = createDemoSnapshotState('2026-12-07');
+    localState.updatedAt = '2026-12-08T10:00:00.000Z';
+    localState.directorMemories = [
+      {
+        id: 'mem-athlete-1',
+        source: 'athlete',
+        category: 'preference',
+        fact: 'Never schedule heavy squats before Thursday intervals',
+        pinned: true,
+        createdAt: '2026-12-08T09:00:00.000Z',
+        updatedAt: '2026-12-08T09:00:00.000Z',
+      },
+      {
+        id: 'mem-deleted-remote',
+        source: 'director',
+        category: 'coach_note',
+        fact: 'Old note that remote deleted',
+        createdAt: '2026-12-08T08:00:00.000Z',
+        updatedAt: '2026-12-08T08:00:00.000Z',
+      },
+    ];
+
+    const remoteState = createDemoSnapshotState('2026-12-07');
+    remoteState.updatedAt = '2026-12-08T11:00:00.000Z';
+    remoteState.deletedMemoryIds = {
+      'mem-deleted-remote': Date.parse('2026-12-08T10:30:00.000Z'),
+    };
+    remoteState.directorMemories = [
+      {
+        id: 'mem-remote-coach',
+        source: 'cruxlab',
+        category: 'injury',
+        fact: 'Protect right A2 pulley for 10 days',
+        createdAt: '2026-12-08T10:00:00.000Z',
+        updatedAt: '2026-12-08T10:00:00.000Z',
+      },
+    ];
+
+    const merged = mergeSztabStates(localState, remoteState);
+    expect(merged.directorMemories?.some((m) => m.id === 'mem-athlete-1')).toBe(true);
+    expect(merged.directorMemories?.some((m) => m.id === 'mem-remote-coach')).toBe(true);
+    expect(merged.directorMemories?.some((m) => m.id === 'mem-deleted-remote')).toBe(false);
+
+    // Harvest from all 3 coach cloud states + peer notes, skipping tombstoned externalKey
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url === '/api/sync/state/biegatak') {
+        return {
+          ok: true,
+          json: async () => ({
+            state: {
+              coachStore: {
+                profile: { vdot: 51, physiology: { lthr: 170, easyHrCapPctLthr: 88, thresholdPaceMps: 3.9 } },
+                memories: [{ id: 101, category: 'injury', fact: 'Left Achilles tightness on cold mornings' }],
+              },
+            },
+          }),
+        };
+      }
+      if (url === '/api/sync/state/fieldwork') {
+        return {
+          ok: true,
+          json: async () => ({
+            state: {
+              adaptive: { profile: { constraints: ['left_achilles'] } },
+              coachHistory: [{ role: 'assistant', content: 'Keep soleus isometrics 3x45s on Tuesday.' }],
+            },
+          }),
+        };
+      }
+      if (url === '/api/sync/state/cruxlab') {
+        return {
+          ok: true,
+          json: async () => ({
+            state: {
+              athlete: { injuryNotes: 'Mild right ring-finger A2 pulley stiffness', equipmentAccess: ['hangboard'] },
+            },
+          }),
+        };
+      }
+      if (String(url).includes('/api/coach/context')) {
+        return {
+          ok: true,
+          json: async () => ({
+            activePeerNotes: [
+              { id: 'n1', from_app: 'biegatak', category: 'fatigue_warning', message: 'High 7d running strain — cap leg eccentrics.' },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const synced = await syncCrossCoachMemories(
+      merged.directorMemories ?? [],
+      { 'bt-mem-101': Date.now() + 1000 },
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(synced.memories.some((m) => m.externalKey === 'bt-mem-101')).toBe(false);
+    expect(synced.memories.some((m) => m.source === 'biegatak' && m.category === 'physiology')).toBe(true);
+    expect(synced.memories.some((m) => m.source === 'fieldwork' && m.category === 'injury')).toBe(true);
+    expect(synced.memories.some((m) => m.source === 'cruxlab' && m.category === 'injury')).toBe(true);
+    expect(synced.memories.some((m) => m.externalKey === 'peer-n1')).toBe(true);
+
+    // Re-running sync deduplicates cleanly with addedCount = 0
+    const resynced = await syncCrossCoachMemories(
+      synced.memories,
+      { 'bt-mem-101': Date.now() + 1000 },
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(resynced.addedCount).toBe(0);
+    expect(resynced.memories.length).toBe(synced.memories.length);
   });
 });

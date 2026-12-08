@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Bot,
+  Brain,
   Calendar,
   Check,
   ChevronDown,
@@ -51,6 +52,9 @@ interface CommandDeckProps {
   cloudSecretsLoaded?: string[];
   gcalConnected?: boolean;
   isNegotiating: boolean;
+  memoryCount?: number;
+  pinnedMemoryCount?: number;
+  onOpenMemoryBank?: () => void;
   onUpdateSportDirective: (sport: SportId, patch: Partial<SportDirective>) => void;
   onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
   onSetDoubleDayAllowed: (allowed: boolean) => void;
@@ -103,6 +107,9 @@ export function CommandDeck({
   cloudSecretsLoaded = [],
   gcalConnected = false,
   isNegotiating,
+  memoryCount = 0,
+  pinnedMemoryCount = 0,
+  onOpenMemoryBank,
   onUpdateSportDirective,
   onSetFieldworkSubFocus,
   onSetDoubleDayAllowed,
@@ -217,15 +224,30 @@ export function CommandDeck({
             <MessageSquareText className="h-3.5 w-3.5 text-[var(--accent-command)]" aria-hidden="true" />
             <span>Your Proposals &amp; Brief for the AI Director</span>
           </label>
-          {config.directorPrompt && (
-            <button
-              type="button"
-              onClick={() => onSetDirectorPrompt('')}
-              className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              Clear
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {onOpenMemoryBank && (
+              <button
+                type="button"
+                onClick={onOpenMemoryBank}
+                className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+              >
+                <Brain className="h-3 w-3" aria-hidden="true" />
+                <span>
+                  Memory Bank · {memoryCount}
+                  {pinnedMemoryCount > 0 ? ` (${pinnedMemoryCount} pinned)` : ''}
+                </span>
+              </button>
+            )}
+            {config.directorPrompt && (
+              <button
+                type="button"
+                onClick={() => onSetDirectorPrompt('')}
+                className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
         <textarea
           id="sztab-director-prompt"

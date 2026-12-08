@@ -601,4 +601,87 @@ describe('domain adapters & director round-table', () => {
     expect(run?.intervalsSteps?.length).toBeGreaterThan(0);
     expect(run?.orchestratedBy).toBe('sztab');
   });
+
+  it('passes directorMemoryBank to AI Director and extracts durable new memories', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const cfg = {
+      ...demo.config,
+      aiProvider: 'deepseek' as const,
+      aiModel: 'deepseek-chat',
+      directorPrompt: 'Remember that I prefer long runs on Sunday morning.',
+    };
+
+    const capturedBodies: any[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('api.deepseek.com')) {
+        capturedBodies.push(JSON.parse(String(init?.body || '{}')));
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Honored Memory Bank and athlete rule.',
+                    newMemories: [
+                      { category: 'goal', fact: 'Targeting sub-1:28 Autumn Half Marathon' },
+                    ],
+                    negotiation: [
+                      { round: 2, speaker: 'director', stance: 'approve', message: 'Checked memory bank.' },
+                    ],
+                    sessions: [
+                      {
+                        id: 'mem-run-1',
+                        sport: 'biegatak',
+                        date: '2026-12-13',
+                        slot: 'anytime',
+                        startTime: '09:00',
+                        durationMin: 80,
+                        title: 'Sunday Long Run',
+                        category: 'long_run',
+                        intensity: 'low',
+                        rpe: 5,
+                        rationale: 'Honors memory bank.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 503, text: async () => 'fallback' };
+    });
+
+    const proposal = await runDirectorRoundTable(
+      cfg,
+      [],
+      [],
+      { deepseek: 'sk-test' },
+      mockFetch as unknown as typeof fetch,
+      {
+        directorMemories: [
+          {
+            id: 'm1',
+            source: 'cruxlab',
+            category: 'injury',
+            fact: 'Avoid max-hangs when right A2 pulley is sore',
+            pinned: true,
+            createdAt: '2026-12-08T10:00:00.000Z',
+            updatedAt: '2026-12-08T10:00:00.000Z',
+          },
+        ],
+      },
+    );
+
+    const directorCall = capturedBodies.find((b) =>
+      String(b.messages?.[1]?.content || '').includes('directorMemoryBank'),
+    );
+    expect(directorCall).toBeDefined();
+    expect(directorCall.messages[1].content).toContain('Avoid max-hangs when right A2 pulley is sore');
+    expect(proposal.extractedMemories?.some((m) => m.fact.includes('long runs on Sunday morning'))).toBe(true);
+    expect(proposal.extractedMemories?.some((m) => m.fact.includes('sub-1:28 Autumn Half Marathon'))).toBe(true);
+  });
 });

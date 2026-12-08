@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Bot,
+  Brain,
   Calendar,
   Cloud,
   CloudOff,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AgentRoundTable } from './components/AgentRoundTable';
 import { CommandDeck } from './components/CommandDeck';
+import { MemoryBank } from './components/MemoryBank';
 import { ReportsCenter } from './components/ReportsCenter';
 import { TelemetryLab } from './components/TelemetryLab';
 import { ThemeToggle } from './components/ThemeToggle';
@@ -32,12 +34,13 @@ import { DEFAULT_WHAT_IF_SCENARIOS } from './engine/whatIf';
 import { sztabActions, useSztabStore } from './store/useSztabStore';
 import type { GCalSyncDiff, OrchestrationConfig, WhatIfScenario } from './types/sztab';
 
-type TabId = 'command' | 'calendar' | 'roundtable' | 'telemetry' | 'reports';
+type TabId = 'command' | 'calendar' | 'roundtable' | 'memory' | 'telemetry' | 'reports';
 
 const TABS: Array<{ id: TabId; label: string; icon: typeof SlidersHorizontal }> = [
   { id: 'command', label: 'Command & Priorities', icon: SlidersHorizontal },
   { id: 'calendar', label: 'Calendar & Causal Arcs', icon: Calendar },
   { id: 'roundtable', label: 'Agent Round-Table', icon: Bot },
+  { id: 'memory', label: 'Memory Bank', icon: Brain },
   { id: 'telemetry', label: 'Load & Relationships', icon: Activity },
   { id: 'reports', label: 'Reports & Exports', icon: FileBarChart2 },
 ];
@@ -311,6 +314,11 @@ export default function App() {
                       Staged
                     </span>
                   )}
+                  {tab.id === 'memory' && store.directorMemories.length > 0 && (
+                    <span className="rounded-full bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--text-secondary)]">
+                      {store.directorMemories.length}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -341,6 +349,9 @@ export default function App() {
               cloudSecretsLoaded={store.cloudSecretsLoaded}
               gcalConnected={Boolean(store.gcalAccessToken)}
               isNegotiating={store.isOrchestrating}
+              memoryCount={store.directorMemories.length}
+              pinnedMemoryCount={store.directorMemories.filter((m) => m.pinned).length}
+              onOpenMemoryBank={() => setActiveTab('memory')}
               onUpdateSportDirective={(sport, patch) =>
                 store.updateSportDirective(sport, patch)
               }
@@ -473,6 +484,19 @@ export default function App() {
               onLifeHappened={(ev) => {
                 store.triggerLifeHappened(ev);
               }}
+            />
+          </div>
+        )}
+
+        {activeTab === 'memory' && (
+          <div role="tabpanel" aria-labelledby="tab-memory">
+            <MemoryBank
+              memories={store.directorMemories}
+              syncing={store.memoriesSyncing}
+              onAddMemory={(input) => store.addDirectorMemory(input)}
+              onUpdateMemory={(id, patch) => store.updateDirectorMemory(id, patch)}
+              onDeleteMemory={(id) => store.deleteDirectorMemory(id)}
+              onSyncCoachMemories={() => store.syncCoachMemories()}
             />
           </div>
         )}

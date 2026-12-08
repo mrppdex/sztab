@@ -238,6 +238,33 @@ export interface CloudSyncStatus {
   error?: string;
 }
 
+export type DirectorMemorySource =
+  | 'athlete'
+  | 'director'
+  | 'biegatak'
+  | 'fieldwork'
+  | 'cruxlab';
+
+export type DirectorMemoryCategory =
+  | 'injury'
+  | 'preference'
+  | 'physiology'
+  | 'schedule'
+  | 'equipment'
+  | 'goal'
+  | 'coach_note';
+
+export interface DirectorMemoryItem {
+  id: string;
+  source: DirectorMemorySource;
+  category: DirectorMemoryCategory;
+  fact: string;
+  pinned?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  externalKey?: string;
+}
+
 export interface OrchestrationProposal {
   proposedSessions: SztabSession[];
   negotiationTrace: NegotiationTurn[];
@@ -250,6 +277,7 @@ export interface OrchestrationProposal {
   aiModelUsed?: string;
   aiLatencyMs?: number;
   aiFallbackReason?: string;
+  extractedMemories?: DirectorMemoryItem[];
 }
 
 export interface IntervalsPlannedEvent {
@@ -281,6 +309,8 @@ export interface SztabPersistedState {
   stagedProposal: OrchestrationProposal | null;
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
+  directorMemories?: DirectorMemoryItem[];
+  deletedMemoryIds?: Record<string, number>;
   lastApprovedAt?: string;
   updatedAt?: string;
   gcalLastSyncAt?: string;
