@@ -1,0 +1,256 @@
+export type SportId = 'biegatak' | 'fieldwork' | 'cruxlab';
+
+export type PriorityTier =
+  | 'primary_peak'
+  | 'secondary_build'
+  | 'maintenance'
+  | 'excluded';
+
+export type FieldworkSubFocus =
+  | 'general_strength'
+  | 'running_support'
+  | 'climbing_antagonist'
+  | 'hybrid_power'
+  | 'mobility_prehab';
+
+export type TimeSlot = 'am' | 'pm' | 'evening';
+
+export type PhysiologicalSystem =
+  | 'aerobic_cardio'
+  | 'muscular_eccentric'
+  | 'tendon_pulley'
+  | 'cns_metabolic';
+
+export interface SystemLoadBreakdown {
+  aerobic_cardio: number;
+  muscular_eccentric: number;
+  tendon_pulley: number;
+  cns_metabolic: number;
+  totalTss: number;
+}
+
+export interface IntervalsWorkoutStep {
+  type: 'warmup' | 'work' | 'rest' | 'cooldown';
+  durationSec: number;
+  targetPace?: string;
+  targetHrZone?: string;
+  description: string;
+}
+
+export interface SztabSession {
+  id: string;
+  sport: SportId;
+  date: string; // YYYY-MM-DD
+  slot: TimeSlot;
+  startTime: string; // HH:mm
+  durationMin: number;
+  title: string;
+  subtitle?: string;
+  category: string;
+  intensity: 'low' | 'moderate' | 'high' | 'max';
+  rpe: number; // 1-10
+  systemLoad: SystemLoadBreakdown;
+  rationale: string;
+  priorityTier: PriorityTier;
+  deepLink: string;
+  intervalsSteps?: IntervalsWorkoutStep[];
+  exercises?: string[];
+  gcalEventId?: string;
+  syncStatus: 'draft' | 'staged' | 'synced' | 'modified';
+  completed?: boolean;
+  actualTss?: number;
+}
+
+export interface SportDirective {
+  sport: SportId;
+  included: boolean;
+  priorityTier: PriorityTier;
+  maxSessionsPerWeek: number;
+  maxHoursPerWeek: number;
+  notes?: string;
+}
+
+export interface DayAvailability {
+  date: string; // YYYY-MM-DD
+  am: boolean;
+  pm: boolean;
+  evening: boolean;
+  maxHours: number;
+}
+
+export interface TargetEvent {
+  id: string;
+  sport: SportId;
+  name: string;
+  date: string; // YYYY-MM-DD
+  priority: 'A' | 'B' | 'C';
+}
+
+export type AiProviderMode = 'local' | 'deepseek' | 'gemini' | 'live_biegatak';
+
+export interface OrchestrationConfig {
+  weekStartIso: string; // Monday YYYY-MM-DD
+  sportDirectives: Record<SportId, SportDirective>;
+  fieldworkSubFocus: FieldworkSubFocus;
+  doubleDayAllowed: boolean;
+  availability: DayAvailability[];
+  targetEvents: TargetEvent[];
+  aiProvider: AiProviderMode;
+  aiModel: string;
+  gcalSyncEnabled: boolean;
+  gcalCalendarId?: string;
+}
+
+export interface CausalEdge {
+  id: string;
+  sourceSessionId: string;
+  targetSessionId: string;
+  kind: 'interference' | 'synergy';
+  severity: 'critical' | 'warning' | 'info' | 'positive';
+  system: PhysiologicalSystem;
+  hoursApart: number;
+  ruleId: string;
+  title: string;
+  explanation: string;
+  recommendation?: string;
+}
+
+export interface DailyLoadPoint {
+  date: string;
+  isActual: boolean;
+  actualTss: number;
+  plannedTss: number;
+  ctl: number;
+  atl: number;
+  tsb: number;
+  acwr: number;
+  systems: SystemLoadBreakdown;
+}
+
+export interface NegotiationTurn {
+  id: string;
+  round: number;
+  speaker: 'director' | SportId;
+  speakerLabel: string;
+  stance: 'propose' | 'challenge' | 'concede' | 'approve' | 'veto';
+  message: string;
+  affectedSessionIds?: string[];
+  timestamp: string;
+}
+
+export interface PlanDiffItem {
+  sessionId: string;
+  action: 'added' | 'removed' | 'moved' | 'modified' | 'unchanged';
+  before?: Partial<SztabSession>;
+  after?: Partial<SztabSession>;
+  reason: string;
+}
+
+export interface CalendarBusyBlock {
+  id: string;
+  date: string; // YYYY-MM-DD
+  startTime: string; // HH:mm
+  endTime: string; // HH:mm
+  summary: string;
+  source: 'gcal_primary' | 'gcal_sztab' | 'manual';
+}
+
+export interface LifeHappenedEvent {
+  type:
+    | 'missed_session'
+    | 'high_fatigue'
+    | 'illness_recovery'
+    | 'travel_crunch'
+    | 'gcal_conflict';
+  date: string;
+  affectedSessionId?: string;
+  severity: 'mild' | 'moderate' | 'severe';
+  notes?: string;
+}
+
+export interface WhatIfScenario {
+  id: string;
+  label: string;
+  description: string;
+  configPatch: {
+    sportDirectives?: Partial<Record<SportId, Partial<SportDirective>>>;
+    fieldworkSubFocus?: FieldworkSubFocus;
+    doubleDayAllowed?: boolean;
+  };
+}
+
+export interface WhatIfComparison {
+  scenarioId: string;
+  label: string;
+  baselineHours: number;
+  scenarioHours: number;
+  baselineTss: number;
+  scenarioTss: number;
+  endTsbBaseline: number;
+  endTsbScenario: number;
+  criticalInterferencesBaseline: number;
+  criticalInterferencesScenario: number;
+  systemDelta: SystemLoadBreakdown;
+  summary: string;
+}
+
+export interface ComplianceAuditReport {
+  weekStartIso: string;
+  generatedAt: string;
+  totalPlannedHours: number;
+  totalPlannedTss: number;
+  sportBreakdown: Record<
+    SportId,
+    { sessions: number; hours: number; tss: number; sharePct: number }
+  >;
+  systemTotals: SystemLoadBreakdown;
+  acwrPeak: number;
+  tsbMin: number;
+  redsRiskFlag: 'green' | 'amber' | 'red';
+  redsNotes: string[];
+  criticalInterferences: CausalEdge[];
+  synergies: CausalEdge[];
+  overallVerdict: string;
+}
+
+export interface GCalSyncDiff {
+  toCreate: SztabSession[];
+  toUpdate: SztabSession[];
+  toDeleteIds: string[];
+  conflicts: Array<{ session: SztabSession; busyBlock: CalendarBusyBlock }>;
+}
+
+export interface CloudSyncStatus {
+  signedIn: boolean;
+  userEmail?: string;
+  mode: 'cloud' | 'demo_snapshot';
+  lastSyncedAt?: string;
+  error?: string;
+}
+
+export interface OrchestrationProposal {
+  proposedSessions: SztabSession[];
+  negotiationTrace: NegotiationTurn[];
+  diff: PlanDiffItem[];
+  edges: CausalEdge[];
+  summary: string;
+  generatedAt: string;
+  modeUsed: AiProviderMode;
+}
+
+export interface SztabPersistedState {
+  version: number;
+  config: OrchestrationConfig;
+  sessions: SztabSession[];
+  stagedProposal: OrchestrationProposal | null;
+  busyBlocks: CalendarBusyBlock[];
+  historicalLoad: DailyLoadPoint[];
+  lastApprovedAt?: string;
+  gcalLastSyncAt?: string;
+  localApiKeys?: {
+    deepseek?: string;
+    gemini?: string;
+    gcalClientId?: string;
+    intervalsApiKey?: string;
+  };
+}

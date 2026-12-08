@@ -1,0 +1,180 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+/* ==========================================================================
+   SZTAB — Kinetic Command Staff Design System
+   Light: Tactical Chalk / Parchment | Dark: Carbon Command Slate
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  --font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Surfaces */
+  --bg-canvas: light-dark(#f4f3ef, #0a0d12);
+  --bg-surface: light-dark(#ffffff, #11161f);
+  --bg-surface-elevated: light-dark(#fcfbf8, #171d28);
+  --bg-surface-muted: light-dark(#eae7df, #1b2230);
+  --bg-surface-hover: light-dark(#e1ddd3, #232c3d);
+
+  /* Borders */
+  --border-subtle: light-dark(#e0dcd2, #242e3f);
+  --border-strong: light-dark(#c8c1b2, #364359);
+
+  /* Typography */
+  --text-primary: light-dark(#14181f, #f1f5f9);
+  --text-secondary: light-dark(#4b5563, #9aa6b8);
+  --text-muted: light-dark(#6b7280, #6f7c91);
+  --text-inverse: light-dark(#ffffff, #0a0d12);
+
+  /* Sport Accents: BiegaTak (Amber/Orange) */
+  --sport-biegatak: light-dark(#d97706, #f59e0b);
+  --sport-biegatak-soft: light-dark(rgba(217, 119, 6, 0.12), rgba(245, 158, 11, 0.15));
+  --sport-biegatak-border: light-dark(rgba(217, 119, 6, 0.35), rgba(245, 158, 11, 0.4));
+
+  /* Sport Accents: Fieldwork (Emerald/Cyan) */
+  --sport-fieldwork: light-dark(#059669, #10b981);
+  --sport-fieldwork-soft: light-dark(rgba(5, 150, 105, 0.12), rgba(16, 185, 129, 0.15));
+  --sport-fieldwork-border: light-dark(rgba(5, 150, 105, 0.35), rgba(16, 185, 129, 0.4));
+
+  /* Sport Accents: CruxLab (Violet/Rose) */
+  --sport-cruxlab: light-dark(#7c3aed, #a78bfa);
+  --sport-cruxlab-soft: light-dark(rgba(124, 58, 237, 0.12), rgba(167, 139, 250, 0.16));
+  --sport-cruxlab-border: light-dark(rgba(124, 58, 237, 0.35), rgba(167, 139, 250, 0.42));
+
+  /* Google Calendar (Slate/Blue) */
+  --sport-gcal: light-dark(#2563eb, #60a5fa);
+  --sport-gcal-soft: light-dark(rgba(37, 99, 235, 0.11), rgba(96, 165, 250, 0.14));
+  --sport-gcal-border: light-dark(rgba(37, 99, 235, 0.34), rgba(96, 165, 250, 0.38));
+
+  /* Telemetry / Status */
+  --status-critical: light-dark(#e11d48, #fb7185);
+  --status-critical-soft: light-dark(rgba(225, 29, 72, 0.12), rgba(251, 113, 133, 0.16));
+  --status-warning: light-dark(#d97706, #fbbf24);
+  --status-warning-soft: light-dark(rgba(217, 119, 6, 0.12), rgba(251, 191, 36, 0.15));
+  --status-optimal: light-dark(#059669, #34d399);
+  --status-optimal-soft: light-dark(rgba(5, 150, 105, 0.12), rgba(52, 211, 153, 0.15));
+
+  --accent-command: light-dark(#0f172a, #38bdf8);
+  --focus-ring: light-dark(#0284c7, #38bdf8);
+
+  --shadow-card: light-dark(
+    0 1px 2px rgba(20, 24, 31, 0.05),
+    0 1px 2px rgba(0, 0, 0, 0.35)
+  );
+  --shadow-elevated: light-dark(
+    0 10px 28px -6px rgba(20, 24, 31, 0.12),
+    0 14px 32px -6px rgba(0, 0, 0, 0.55)
+  );
+
+  accent-color: var(--focus-ring);
+  scrollbar-color: light-dark(#9ca3af, #3b475c) transparent;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native <dialog> modal scroll containment (modern-web-guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 1rem;
+  box-shadow: var(--shadow-elevated);
+  padding: 0;
+  max-width: min(94vw, 44rem);
+  width: 100%;
+  margin: auto;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(10, 13, 18, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+/* Native switch control styling */
+input[type='checkbox'][switch] {
+  accent-color: var(--focus-ring);
+  cursor: pointer;
+}
+
+input[type='checkbox'][switch]:focus-visible,
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Accessible tablist underline via border (WCAG 1.4.1 & forced-colors safe) */
+.sztab-tab {
+  position: relative;
+  flex: none;
+}
+
+.sztab-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0 0;
+  border-block-end: 3px solid var(--accent-command);
+}
+
+/* Card utility */
+.sztab-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.875rem;
+  box-shadow: var(--shadow-card);
+}
+
+/* Print / PDF Dossier mode */
+@media print {
+  header,
+  nav[role='tablist'],
+  .no-print {
+    display: none !important;
+  }
+
+  body,
+  .sztab-card {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+}

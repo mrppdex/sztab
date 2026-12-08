@@ -1,0 +1,682 @@
+import { useState } from 'react';
+import {
+  Bot,
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  Dumbbell,
+  Footprints,
+  KeyRound,
+  Mountain,
+  Play,
+  Plus,
+  Sparkles,
+  Target,
+  Trash2,
+} from 'lucide-react';
+import type {
+  AiProviderMode,
+  DayAvailability,
+  FieldworkSubFocus,
+  OrchestrationConfig,
+  PriorityTier,
+  SportDirective,
+  SportId,
+  SztabPersistedState,
+  TargetEvent,
+} from '../types/sztab';
+import {
+  FIELDWORK_SUBFOCUS_META,
+  formatDayLabel,
+  SPORT_IDS,
+  SPORT_META,
+  suggestFieldworkSubFocus,
+  TIER_LABELS,
+} from './sportMeta';
+
+interface CommandDeckProps {
+  config: OrchestrationConfig;
+  localApiKeys?: SztabPersistedState['localApiKeys'];
+  isNegotiating: boolean;
+  onUpdateSportDirective: (sport: SportId, patch: Partial<SportDirective>) => void;
+  onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
+  onSetDoubleDayAllowed: (allowed: boolean) => void;
+  onUpdateAvailability: (date: string, patch: Partial<DayAvailability>) => void;
+  onAddTargetEvent: (event: Omit<TargetEvent, 'id'>) => void;
+  onRemoveTargetEvent: (id: string) => void;
+  onUpdateConfig: (patch: Partial<OrchestrationConfig>) => void;
+  onUpdateApiKeys: (patch: NonNullable<SztabPersistedState['localApiKeys']>) => void;
+  onRunRoundTable: () => void;
+}
+
+const SPORT_ICONS: Record<SportId, typeof Footprints> = {
+  biegatak: Footprints,
+  fieldwork: Dumbbell,
+  cruxlab: Mountain,
+};
+
+const PROVIDER_PRESETS: Record<AiProviderMode, { label: string; defaultModel: string; desc: string }> = {
+  local: {
+    label: 'Deterministic Local Staff',
+    defaultModel: 'sztab-local-v1',
+    desc: 'Zero-latency offline rules engine across all 3 domain coaches',
+  },
+  live_biegatak: {
+    label: 'Live BiegaTak + Local Hybrid',
+    defaultModel: 'biegatak-coach-api',
+    desc: 'Calls /biegatak-api/api/coach/orchestrate when online, local fallback',
+  },
+  deepseek: {
+    label: 'BYOK DeepSeek',
+    defaultModel: 'deepseek-reasoner',
+    desc: 'Uses your DeepSeek API key for Director synthesis',
+  },
+  gemini: {
+    label: 'BYOK Gemini',
+    defaultModel: 'gemini-2.5-flash',
+    desc: 'Uses your Gemini API key for Director synthesis',
+  },
+};
+
+export function CommandDeck({
+  config,
+  localApiKeys,
+  isNegotiating,
+  onUpdateSportDirective,
+  onSetFieldworkSubFocus,
+  onSetDoubleDayAllowed,
+  onUpdateAvailability,
+  onAddTargetEvent,
+  onRemoveTargetEvent,
+  onUpdateConfig,
+  onUpdateApiKeys,
+  onRunRoundTable,
+}: CommandDeckProps) {
+  const [showKeys, setShowKeys] = useState(false);
+  const [newEventName, setNewEventName] = useState('');
+  const [newEventSport, setNewEventSport] = useState<SportId>('biegatak');
+  const [newEventDate, setNewEventDate] = useState(config.weekStartIso);
+  const [newEventPriority, setNewEventPriority] = useState<'A' | 'B' | 'C'>('A');
+
+  const subFocusSuggestion = suggestFieldworkSubFocus(config.sportDirectives);
+  const isSubFocusAligned = config.fieldworkSubFocus === subFocusSuggestion.recommended;
+
+  const totalMaxHours = SPORT_IDS.reduce((sum, id) => {
+    const dir = config.sportDirectives[id];
+    return dir.included && dir.priorityTier !== 'excluded' ? sum + dir.maxHoursPerWeek : sum;
+  }, 0);
+
+  const handleSportToggle = (sport: SportId, checked: boolean) => {
+    const current = config.sportDirectives[sport];
+    const nextTier: PriorityTier = checked
+      ? current.priorityTier === 'excluded'
+        ? 'secondary_build'
+        : current.priorityTier
+      : 'excluded';
+    onUpdateSportDirective(sport, { included: checked, priorityTier: nextTier });
+
+    // Auto-reflect excluded sports in Fieldwork sub-focus
+    const simulated = {
+      ...config.sportDirectives,
+      [sport]: { ...current, included: checked, priorityTier: nextTier },
+    };
+    const nextSuggestion = suggestFieldworkSubFocus(simulated);
+    onSetFieldworkSubFocus(nextSuggestion.recommended);
+  };
+
+  const handleAddEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newEventName.trim()) return;
+    onAddTargetEvent({
+      sport: newEventSport,
+      name: newEventName.trim(),
+      date: newEventDate,
+      priority: newEventPriority,
+    });
+    setNewEventName('');
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Top Hero Action Bar */}
+      <section className="sztab-card p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent-command)]" aria-hidden="true" />
+            <span>Microcycle Command &amp; Priorities</span>
+            <span className="font-mono-num text-[var(--text-secondary)]">
+              Week of {config.weekStartIso}
+            </span>
+          </div>
+          <h2 className="mt-1 text-xl font-bold tracking-tight text-[var(--text-primary)]">
+            Set Sport Tiers, Caps &amp; Availability — Then Convene the Staff
+          </h2>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            Combined weekly cap:{' '}
+            <span className="font-mono-num font-semibold text-[var(--text-primary)]">
+              {totalMaxHours.toFixed(1)}h
+            </span>{' '}
+            across{' '}
+            <span className="font-mono-num font-semibold text-[var(--text-primary)]">
+              {SPORT_IDS.filter((id) => config.sportDirectives[id].included).length}
+            </span>{' '}
+            active disciplines.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRunRoundTable}
+          disabled={isNegotiating}
+          className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-slate-900 dark:bg-sky-400 px-5 py-3 text-sm font-semibold text-white dark:text-slate-950 shadow-sm hover:opacity-92 disabled:opacity-60 transition-opacity cursor-pointer shrink-0"
+        >
+          <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+          <span>{isNegotiating ? 'Convening Coaches…' : 'Run Agent Round-Table'}</span>
+        </button>
+      </section>
+
+      {/* Sport Directives Grid */}
+      <section aria-labelledby="sport-directives-heading">
+        <div className="flex items-center justify-between mb-3">
+          <h3
+            id="sport-directives-heading"
+            className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+          >
+            1. Discipline Priority &amp; Volume Caps
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {SPORT_IDS.map((sport) => {
+            const meta = SPORT_META[sport];
+            const dir = config.sportDirectives[sport];
+            const Icon = SPORT_ICONS[sport];
+            const active = dir.included && dir.priorityTier !== 'excluded';
+
+            return (
+              <article
+                key={sport}
+                className={`sztab-card p-4 transition-all ${
+                  active ? '' : 'opacity-70 bg-[var(--bg-surface-muted)]'
+                }`}
+                style={{
+                  borderTopWidth: '3px',
+                  borderTopColor: active ? meta.accentVar : 'var(--border-subtle)',
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border"
+                      style={{
+                        backgroundColor: meta.softVar,
+                        borderColor: meta.borderVar,
+                        color: meta.accentVar,
+                      }}
+                    >
+                      <Icon className="h-4.5 w-4.5" aria-hidden="true" />
+                    </span>
+                    <div>
+                      <h4 className="font-display font-bold text-base text-[var(--text-primary)]">
+                        {meta.name}
+                      </h4>
+                      <p className="text-xs text-[var(--text-muted)]">{meta.discipline}</p>
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)] cursor-pointer select-none">
+                    <span>{active ? 'Active' : 'Paused'}</span>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label={`Include ${meta.name}`}
+                      checked={active}
+                      onChange={(e) => handleSportToggle(sport, e.target.checked)}
+                      className="h-4 w-7 accent-current"
+                    />
+                  </label>
+                </div>
+
+                {/* Role Tier */}
+                <div className="mt-4">
+                  <label
+                    htmlFor={`tier-${sport}`}
+                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                  >
+                    Role Tier
+                  </label>
+                  <select
+                    id={`tier-${sport}`}
+                    disabled={!active}
+                    value={dir.priorityTier}
+                    onChange={(e) =>
+                      onUpdateSportDirective(sport, {
+                        priorityTier: e.target.value as PriorityTier,
+                        included: e.target.value !== 'excluded',
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    {(['primary_peak', 'secondary_build', 'maintenance'] as PriorityTier[]).map(
+                      (tier) => (
+                        <option key={tier} value={tier}>
+                          {TIER_LABELS[tier].label} — {TIER_LABELS[tier].short}
+                        </option>
+                      ),
+                    )}
+                    {!active && <option value="excluded">Excluded</option>}
+                  </select>
+                </div>
+
+                {/* Session & Hour Caps */}
+                <div className="mt-4 grid grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor={`sessions-${sport}`}
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Max Sessions / wk
+                    </label>
+                    <input
+                      id={`sessions-${sport}`}
+                      type="number"
+                      min={0}
+                      max={14}
+                      disabled={!active}
+                      value={dir.maxSessionsPerWeek}
+                      onChange={(e) =>
+                        onUpdateSportDirective(sport, {
+                          maxSessionsPerWeek: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-sm text-[var(--text-primary)] disabled:opacity-50"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`hours-${sport}`}
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Max Hours / wk
+                    </label>
+                    <input
+                      id={`hours-${sport}`}
+                      type="number"
+                      min={0}
+                      max={30}
+                      step={0.5}
+                      disabled={!active}
+                      value={dir.maxHoursPerWeek}
+                      onChange={(e) =>
+                        onUpdateSportDirective(sport, {
+                          maxHoursPerWeek: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-sm text-[var(--text-primary)] disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Fieldwork Sub-Focus Alignment */}
+      <section className="sztab-card p-5" aria-labelledby="subfocus-heading">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
+          <div>
+            <h3
+              id="subfocus-heading"
+              className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+            >
+              2. Fieldwork Strength Sub-Focus Alignment
+            </h3>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              {subFocusSuggestion.reason}
+            </p>
+          </div>
+          {!isSubFocusAligned && (
+            <button
+              type="button"
+              onClick={() => onSetFieldworkSubFocus(subFocusSuggestion.recommended)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer shrink-0"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              Align to {FIELDWORK_SUBFOCUS_META[subFocusSuggestion.recommended].label}
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {(Object.keys(FIELDWORK_SUBFOCUS_META) as FieldworkSubFocus[]).map((key) => {
+            const info = FIELDWORK_SUBFOCUS_META[key];
+            const selected = config.fieldworkSubFocus === key;
+            const recommended = subFocusSuggestion.recommended === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => onSetFieldworkSubFocus(key)}
+                aria-pressed={selected}
+                className={`text-left rounded-xl border p-3 transition-all cursor-pointer ${
+                  selected
+                    ? 'border-emerald-500 bg-emerald-500/12 ring-1 ring-emerald-500/40'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-[var(--text-primary)]">{info.label}</span>
+                  {recommended && (
+                    <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                      Auto
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                  {info.summary}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 7-Day Availability & Double-Day Matrix + Target Events */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+        <section className="sztab-card p-5 xl:col-span-2" aria-labelledby="availability-heading">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div>
+              <h3
+                id="availability-heading"
+                className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+              >
+                3. 7-Day Availability &amp; AM/PM Double-Day Matrix
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Toggle open training windows and daily hour ceilings.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={config.doubleDayAllowed}
+                onChange={(e) => onSetDoubleDayAllowed(e.target.checked)}
+                className="h-4 w-7"
+              />
+              <span>Allow Double-Days (AM + PM)</span>
+            </label>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2 pr-3 font-semibold">Day</th>
+                  <th className="py-2 px-2 font-semibold text-center">AM</th>
+                  <th className="py-2 px-2 font-semibold text-center">PM</th>
+                  <th className="py-2 px-2 font-semibold text-center">Evening</th>
+                  <th className="py-2 pl-2 font-semibold text-right">Max Hrs</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {config.availability.map((day) => {
+                  const { weekday, shortDate } = formatDayLabel(day.date);
+                  return (
+                    <tr key={day.date} className="hover:bg-[var(--bg-surface-elevated)]">
+                      <td className="py-2 pr-3 font-medium text-[var(--text-primary)] whitespace-nowrap">
+                        <span>{weekday}</span>{' '}
+                        <span className="font-mono-num text-[var(--text-muted)]">{shortDate}</span>
+                      </td>
+                      {(['am', 'pm', 'evening'] as const).map((slot) => (
+                        <td key={slot} className="py-2 px-2 text-center">
+                          <button
+                            type="button"
+                            aria-pressed={day[slot]}
+                            aria-label={`${weekday} ${slot.toUpperCase()} available`}
+                            onClick={() => onUpdateAvailability(day.date, { [slot]: !day[slot] })}
+                            className={`min-w-[3.2rem] rounded-md px-2 py-1 font-mono-num text-[11px] font-semibold border transition-colors cursor-pointer ${
+                              day[slot]
+                                ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                : 'border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {day[slot] ? 'OPEN' : '—'}
+                          </button>
+                        </td>
+                      ))}
+                      <td className="py-2 pl-2 text-right">
+                        <input
+                          type="number"
+                          min={0}
+                          max={8}
+                          step={0.5}
+                          aria-label={`${weekday} max hours`}
+                          value={day.maxHours}
+                          onChange={(e) =>
+                            onUpdateAvailability(day.date, {
+                              maxHours: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-right font-mono-num text-xs text-[var(--text-primary)]"
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Target Events */}
+        <section className="sztab-card p-5 flex flex-col justify-between" aria-labelledby="events-heading">
+          <div>
+            <div className="flex items-center gap-2 mb-3">
+              <Target className="h-4 w-4 text-[var(--accent-command)]" aria-hidden="true" />
+              <h3
+                id="events-heading"
+                className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+              >
+                4. Target Events
+              </h3>
+            </div>
+
+            <ul className="space-y-2 mb-4">
+              {config.targetEvents.map((ev) => {
+                const meta = SPORT_META[ev.sport];
+                return (
+                  <li
+                    key={ev.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold ${meta.badgeClass}`}
+                        >
+                          {ev.priority}
+                        </span>
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {ev.name}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">
+                        {ev.date} · {meta.name}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveTargetEvent(ev.id)}
+                      aria-label={`Remove ${ev.name}`}
+                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
+          <form onSubmit={handleAddEvent} className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+            <input
+              type="text"
+              placeholder="Add race, climb trip, or test…"
+              value={newEventName}
+              onChange={(e) => setNewEventName(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            />
+            <div className="grid grid-cols-3 gap-2">
+              <select
+                value={newEventSport}
+                onChange={(e) => setNewEventSport(e.target.value as SportId)}
+                aria-label="Event sport"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+              >
+                {SPORT_IDS.map((s) => (
+                  <option key={s} value={s}>
+                    {SPORT_META[s].name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="date"
+                value={newEventDate}
+                onChange={(e) => setNewEventDate(e.target.value)}
+                aria-label="Event date"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
+              />
+              <select
+                value={newEventPriority}
+                onChange={(e) => setNewEventPriority(e.target.value as 'A' | 'B' | 'C')}
+                aria-label="Event priority"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+              >
+                <option value="A">A-Race</option>
+                <option value="B">B-Goal</option>
+                <option value="C">C-Prep</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Add Target Event
+            </button>
+          </form>
+        </section>
+      </div>
+
+      {/* AI Model & Cloud/GCal Bar */}
+      <section className="sztab-card p-5" aria-labelledby="ai-gcal-heading">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-2">
+              <Bot className="h-4 w-4 text-[var(--accent-command)]" aria-hidden="true" />
+              <h3
+                id="ai-gcal-heading"
+                className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+              >
+                5. AI Director &amp; Calendar Bridge
+              </h3>
+            </div>
+
+            <select
+              aria-label="AI Provider Mode"
+              value={config.aiProvider}
+              onChange={(e) => {
+                const mode = e.target.value as AiProviderMode;
+                onUpdateConfig({
+                  aiProvider: mode,
+                  aiModel: PROVIDER_PRESETS[mode].defaultModel,
+                });
+              }}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)]"
+            >
+              {(Object.keys(PROVIDER_PRESETS) as AiProviderMode[]).map((mode) => (
+                <option key={mode} value={mode}>
+                  {PROVIDER_PRESETS[mode].label}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="text"
+              aria-label="AI Model Identifier"
+              value={config.aiModel}
+              onChange={(e) => onUpdateConfig({ aiModel: e.target.value })}
+              className="w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 cursor-pointer">
+              <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Google Calendar Sync</span>
+              <input
+                type="checkbox"
+                role="switch"
+                checked={config.gcalSyncEnabled}
+                onChange={(e) => onUpdateConfig({ gcalSyncEnabled: e.target.checked })}
+                className="h-4 w-7"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowKeys((v) => !v)}
+              aria-expanded={showKeys}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>BYOK &amp; Client IDs</span>
+              {showKeys ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        <p className="mt-2 text-xs text-[var(--text-muted)]">
+          {PROVIDER_PRESETS[config.aiProvider].desc}
+        </p>
+
+        {showKeys && (
+          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 border-t border-[var(--border-subtle)] pt-4">
+            {(
+              [
+                { key: 'deepseek', label: 'DeepSeek API Key', placeholder: 'sk-...' },
+                { key: 'gemini', label: 'Gemini API Key', placeholder: 'AIza...' },
+                { key: 'gcalClientId', label: 'Google OAuth Client ID', placeholder: '...apps.googleusercontent.com' },
+                { key: 'intervalsApiKey', label: 'Intervals.icu API Key', placeholder: 'Optional' },
+              ] as const
+            ).map((field) => (
+              <div key={field.key}>
+                <label
+                  htmlFor={`key-${field.key}`}
+                  className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                >
+                  {field.label}
+                </label>
+                <input
+                  id={`key-${field.key}`}
+                  type="password"
+                  autoComplete="off"
+                  placeholder={field.placeholder}
+                  value={localApiKeys?.[field.key] ?? ''}
+                  onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
