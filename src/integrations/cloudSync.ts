@@ -23,6 +23,9 @@ export const DEVICE_ID_KEY = 'paweldos.deviceId';
 export const BIEGATAK_MIRROR_KEY = 'biegatak_orchestrated_plan_v1';
 export const FIELDWORK_MIRROR_KEY = 'fieldwork_orchestrated_schedule_v1';
 export const CRUXLAB_MIRROR_KEY = 'cruxlab_orchestrated_plan_v1';
+export const BIEGATAK_COACH_STORE_KEY = 'biegatak.snapshotCoachStore.v1';
+export const FIELDWORK_ADAPTIVE_KEY = 'fieldwork.adaptive.v2';
+export const CRUXLAB_STORE_KEY = 'cruxlab_climbing_store_v1';
 
 export function getMondayIso(refDate = new Date()): string {
   const d = new Date(Date.UTC(refDate.getUTCFullYear(), refDate.getUTCMonth(), refDate.getUTCDate()));
@@ -432,6 +435,193 @@ export function saveLocalSztabState(state: SztabPersistedState): void {
   }
 }
 
+function mapBiegatakModality(
+  category: string,
+): 'run_easy' | 'run_threshold' | 'run_intervals' | 'run_long' | 'trail_run' | 'recovery' {
+  if (category === 'threshold' || category === 'tempo') return 'run_threshold';
+  if (category === 'intervals' || category === 'vo2max') return 'run_intervals';
+  if (category === 'long_run') return 'run_long';
+  if (category === 'trail_run') return 'trail_run';
+  if (category === 'recovery') return 'recovery';
+  return 'run_easy';
+}
+
+export function buildBiegatakOrchestratedPlan(state: SztabPersistedState) {
+  const syncedAt = state.lastApprovedAt ?? state.updatedAt ?? new Date().toISOString();
+  const weekStart = state.config.weekStartIso;
+  const weekEnd = addDaysIso(weekStart, 6);
+  const tier = state.config.sportDirectives.biegatak.priorityTier;
+  const runSessions = state.sessions
+    .filter((s) => s.sport === 'biegatak')
+    .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`));
+
+  return {
+    id: `sztab-run-${weekStart}`,
+    orchestratedBy: 'sztab' as const,
+    priorityTier: tier,
+    weekStart,
+    weekEnd,
+    syncedAt,
+    updatedAt: syncedAt,
+    rationale:
+      state.config.directorPrompt?.trim() ||
+      `SZTAB orchestrated ${runSessions.length} running session(s) (${tier.replace('_', ' ')}) for ${weekStart}–${weekEnd}.`,
+    mode: 'byok' as const,
+    sessions: runSessions.map((s, idx) => {
+      const steps = (s.intervalsSteps ?? []).map((st) => ({
+        label: st.description || st.type,
+        durationMin: Math.max(1, Math.round(st.durationSec / 60)),
+        targetType: (st.targetPace ? 'pace' : st.targetHrZone ? 'hr' : 'free') as 'pace' | 'hr' | 'free',
+        targetValue: st.targetPace || st.targetHrZone || 'Easy',
+        notes: st.description,
+      }));
+      const estPaceMinPerKm =
+        s.category === 'threshold' ? 4.4 : s.category === 'intervals' ? 4.2 : 5.3;
+      const distanceKm = Number((s.durationMin / estPaceMinPerKm).toFixed(1));
+      return {
+        id: s.id,
+        date: s.date,
+        slot: (s.slot === 'evening' ? 'PM' : 'AM') as 'AM' | 'PM',
+        name: s.title,
+        modality: mapBiegatakModality(s.category),
+        durationMin: s.durationMin,
+        distanceKm,
+        intensity: (s.intensity === 'max' ? 'high' : s.intensity) as 'low' | 'moderate' | 'high',
+        description: s.rationale,
+        steps:
+          steps.length > 0
+            ? steps
+            : [
+                {
+                  label: s.title,
+                  durationMin: s.durationMin,
+                  targetType: 'hr' as const,
+                  targetValue: s.intensity === 'high' ? 'Z4' : 'Z2',
+                  notes: s.rationale,
+                },
+              ],
+        rationale: s.rationale,
+        externalId: `sztab-bt-${s.date}-${idx + 1}`,
+      };
+    }),
+  };
+}
+
+export function buildFieldworkOrchestratedSchedule(state: SztabPersistedState) {
+  const tier = state.config.sportDirectives.fieldwork.priorityTier;
+  const climbingExcluded =
+    !state.config.sportDirectives.cruxlab.included ||
+    state.config.sportDirectives.cruxlab.priorityTier === 'excluded';
+  const strengthSessions = state.sessions.filter((s) => s.sport === 'fieldwork');
+  const schedule: Record<string, Record<string, unknown>> = {};
+
+  for (const s of strengthSessions) {
+    const isLower = s.category === 'strength_lower' || s.category === 'hybrid_power';
+    const isUpper = s.category === 'strength_upper' || s.category === 'climbing_antagonist';
+    const planId =
+      s.fieldworkPlanId ||
+      (s.category === 'mobility'
+        ? 'hands'
+        : isLower
+          ? 'run'
+          : isUpper
+            ? 'cali'
+            : 'cali');
+    schedule[s.date] = {
+      id: `sztab-fw-${s.date}`,
+      date: s.date,
+      planId,
+      variantId: s.durationMin <= 35 ? 'express' : 'classic',
+      effortId: s.intensity === 'high' || s.intensity === 'max' ? 'hard' : 'standard',
+      minutes: Math.max(15, Math.min(90, Math.round(s.durationMin))),
+      title: s.title,
+      focus: state.config.fieldworkSubFocus,
+      rationale: s.rationale,
+      priorityTier: tier,
+      orchestratedBy: 'sztab',
+      suppressFingerboard: climbingExcluded,
+      capLowerEccentric:
+        state.config.sportDirectives.biegatak.included &&
+        state.config.sportDirectives.biegatak.priorityTier === 'primary_peak',
+      ...(Array.isArray(s.exercises) ? { exercises: s.exercises } : {}),
+      ...(Array.isArray(s.exerciseIds) ? { exerciseIds: s.exerciseIds } : {}),
+    };
+  }
+  return schedule;
+}
+
+const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+export function buildCruxlabWeekSessions(state: SztabPersistedState) {
+  const syncedAt = state.lastApprovedAt ?? state.updatedAt ?? new Date().toISOString();
+  const tier = state.config.sportDirectives.cruxlab.priorityTier;
+  const climbSessions = state.sessions
+    .filter((s) => s.sport === 'cruxlab')
+    .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`));
+
+  return climbSessions.map((s) => {
+    const dt = new Date(`${s.date}T12:00:00Z`);
+    const jsDay = Number.isNaN(dt.getTime()) ? 0 : dt.getUTCDay();
+    const dayOfWeek = jsDay === 0 ? 6 : jsDay - 1; // 0=Mon..6=Sun
+    const discipline =
+      s.category === 'endurance_arc'
+        ? ('lead' as const)
+        : s.category === 'max_hang'
+          ? ('strength' as const)
+          : ('boulder' as const);
+    return {
+      id: s.id,
+      dayOfWeek,
+      dayLabel: WEEKDAY_NAMES[dayOfWeek] ?? s.date,
+      discipline,
+      title: s.title,
+      focus: s.subtitle || 'SZTAB Orchestrated',
+      targetDurationMin: s.durationMin,
+      targetRpe: s.rpe,
+      estimatedSrpe: s.durationMin * s.rpe,
+      estimatedFingerLoad: s.systemLoad.tendon_pulley,
+      blocks: [
+        {
+          id: `${s.id}-blk-1`,
+          name: s.title,
+          durationMin: s.durationMin,
+          targetRpe: s.rpe,
+          instructions: s.rationale,
+          studyIds: [],
+        },
+      ],
+      safetyNotes: [s.rationale],
+      studyIds: [],
+      completed: Boolean(s.completed),
+      orchestratedMeta: {
+        orchestratedBy: 'sztab' as const,
+        priorityTier: tier,
+        rationale: s.rationale,
+        syncedAt,
+        sessionDate: s.date,
+      },
+    };
+  });
+}
+
+function mergeFieldworkWeekSchedule(
+  existing: Record<string, unknown> | undefined,
+  weekSchedule: Record<string, Record<string, unknown>>,
+  weekStartIso: string,
+): Record<string, unknown> {
+  const weekEndIso = addDaysIso(weekStartIso, 6);
+  const next: Record<string, unknown> = {};
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    for (const [dateKey, entry] of Object.entries(existing)) {
+      // Keep entries outside the current orchestrated week
+      if (dateKey < weekStartIso || dateKey > weekEndIso) {
+        next[dateKey] = entry;
+      }
+    }
+  }
+  return { ...next, ...weekSchedule };
+}
+
 export function writeCrossAppLocalMirrors(
   state: SztabPersistedState,
 ): void {
@@ -443,6 +633,7 @@ export function writeCrossAppLocalMirrors(
   const climbSessions = state.sessions.filter((s) => s.sport === 'cruxlab');
 
   try {
+    // 1. Legacy SZTAB mirror keys
     window.localStorage.setItem(
       BIEGATAK_MIRROR_KEY,
       JSON.stringify({
@@ -474,6 +665,71 @@ export function writeCrossAppLocalMirrors(
         sessions: climbSessions,
       }),
     );
+
+    // 2. Patch BiegaTak's actual localStorage coachStore
+    try {
+      const rawBt = window.localStorage.getItem(BIEGATAK_COACH_STORE_KEY);
+      const btStore = rawBt ? JSON.parse(rawBt) : {};
+      if (btStore && typeof btStore === 'object') {
+        btStore.orchestratedPlan = buildBiegatakOrchestratedPlan(state);
+        window.localStorage.setItem(BIEGATAK_COACH_STORE_KEY, JSON.stringify(btStore));
+      }
+    } catch {
+      // Ignore BiegaTak local store parse errors
+    }
+
+    // 3. Patch Fieldwork's actual localStorage adaptive state
+    try {
+      const rawFw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
+      const fwState = rawFw ? JSON.parse(rawFw) : {};
+      if (fwState && typeof fwState === 'object') {
+        fwState.orchestratedSchedule = mergeFieldworkWeekSchedule(
+          fwState.orchestratedSchedule,
+          buildFieldworkOrchestratedSchedule(state),
+          state.config.weekStartIso,
+        );
+        window.localStorage.setItem(FIELDWORK_ADAPTIVE_KEY, JSON.stringify(fwState));
+      }
+    } catch {
+      // Ignore Fieldwork local store parse errors
+    }
+
+    // 4. Patch CruxLab's actual localStorage store if activePlan exists
+    try {
+      const rawCx = window.localStorage.getItem(CRUXLAB_STORE_KEY);
+      const cxStore = rawCx ? JSON.parse(rawCx) : null;
+      if (cxStore && typeof cxStore === 'object' && cxStore.activePlan?.weeks?.length) {
+        const cxSessions = buildCruxlabWeekSessions(state);
+        cxStore.activePlan = {
+          ...cxStore.activePlan,
+          orchestratedMeta: {
+            orchestratedBy: 'sztab',
+            priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
+            rationale:
+              state.config.directorPrompt?.trim() ||
+              `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
+            syncedAt: approvedAt,
+          },
+          weeks: cxStore.activePlan.weeks.map((wk: any, i: number) =>
+            i === 0
+              ? {
+                  ...wk,
+                  startDate: state.config.weekStartIso,
+                  sessions: cxSessions,
+                }
+              : wk,
+          ),
+        };
+        cxStore.updatedAt = Date.now();
+        cxStore.sectionTimestamps = {
+          ...(cxStore.sectionTimestamps || {}),
+          activePlan: Date.now(),
+        };
+        window.localStorage.setItem(CRUXLAB_STORE_KEY, JSON.stringify(cxStore));
+      }
+    } catch {
+      // Ignore CruxLab local store parse errors
+    }
   } catch {
     // Ignore storage errors
   }
@@ -515,6 +771,14 @@ export function stripSecretsForCloudUpload(state: SztabPersistedState): SztabPer
   return rest;
 }
 
+export function getStateTimestamp(state: SztabPersistedState | null | undefined): number {
+  if (!state) return 0;
+  return Math.max(
+    Date.parse(state.updatedAt || '') || 0,
+    Date.parse(state.lastApprovedAt || '') || 0,
+  );
+}
+
 export function mergeSztabStates(
   local: SztabPersistedState,
   remote: SztabPersistedState | null | undefined,
@@ -522,9 +786,9 @@ export function mergeSztabStates(
   if (!remote || !remote.config || !Array.isArray(remote.sessions)) {
     return local;
   }
-  const localTs = Date.parse(local.lastApprovedAt || '') || 0;
-  const remoteTs = Date.parse(remote.lastApprovedAt || '') || 0;
-  const primary = remoteTs > localTs ? remote : local;
+  const localTs = getStateTimestamp(local);
+  const remoteTs = getStateTimestamp(remote);
+  const primary = remoteTs >= localTs ? remote : local;
   return {
     ...primary,
     localApiKeys: local.localApiKeys,
@@ -703,12 +967,121 @@ export async function saveCloudSecrets(
   }
 }
 
+async function pushApprovedPlanToSiblingAppsCloud(
+  state: SztabPersistedState,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const deviceId = getDeviceId();
+
+  const patchRemoteAppState = async (
+    appId: 'biegatak' | 'fieldwork' | 'cruxlab',
+    mutate: (remoteState: Record<string, any>) => Record<string, any> | null,
+  ) => {
+    try {
+      const getRes = await fetchFn(`/api/sync/state/${appId}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (!getRes.ok) return;
+      const body = (await getRes.json().catch(() => null)) as {
+        revision?: number;
+        state?: Record<string, any> | null;
+      } | null;
+      if (!body || typeof body.revision !== 'number') return;
+
+      const baseState = body.state && typeof body.state === 'object' ? body.state : {};
+      const nextState = mutate(baseState);
+      if (!nextState) return;
+
+      await fetchFn(`/api/sync/state/${appId}`, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseRevision: body.revision,
+          schemaVersion: 1,
+          deviceId,
+          clientUpdatedAt: nowIso,
+          state: nextState,
+        }),
+      });
+    } catch {
+      // Best-effort sibling cloud sync
+    }
+  };
+
+  await Promise.all([
+    patchRemoteAppState('biegatak', (remoteState) => ({
+      ...remoteState,
+      app: 'biegatak',
+      updatedAt: nowMs,
+      coachStore: {
+        ...(remoteState.coachStore || {}),
+        orchestratedPlan: buildBiegatakOrchestratedPlan(state),
+      },
+    })),
+    patchRemoteAppState('fieldwork', (remoteState) => ({
+      ...remoteState,
+      app: 'fieldwork',
+      updatedAt: nowMs,
+      adaptive: {
+        ...(remoteState.adaptive || { version: 2 }),
+        orchestratedSchedule: mergeFieldworkWeekSchedule(
+          remoteState.adaptive?.orchestratedSchedule,
+          buildFieldworkOrchestratedSchedule(state),
+          state.config.weekStartIso,
+        ),
+      },
+    })),
+    patchRemoteAppState('cruxlab', (remoteState) => {
+      if (!remoteState.activePlan?.weeks?.length) return null;
+      const cxSessions = buildCruxlabWeekSessions(state);
+      return {
+        ...remoteState,
+        app: 'cruxlab',
+        updatedAt: nowMs,
+        sectionTimestamps: {
+          ...(remoteState.sectionTimestamps || {}),
+          activePlan: nowMs,
+        },
+        activePlan: {
+          ...remoteState.activePlan,
+          orchestratedMeta: {
+            orchestratedBy: 'sztab',
+            priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
+            rationale:
+              state.config.directorPrompt?.trim() ||
+              `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
+            syncedAt: state.lastApprovedAt ?? nowIso,
+          },
+          weeks: remoteState.activePlan.weeks.map((wk: any, i: number) =>
+            i === 0
+              ? {
+                  ...wk,
+                  startDate: state.config.weekStartIso,
+                  sessions: cxSessions,
+                }
+              : wk,
+          ),
+        },
+      };
+    }),
+  ]);
+}
+
 export async function syncSztabToCloud(
   state: SztabPersistedState,
   deps: CloudSyncDeps = {},
+  options: { pushToApps?: boolean } = {},
 ): Promise<CloudSyncStatus> {
+  const pushToApps = options.pushToApps ?? true;
   saveLocalSztabState(state);
-  writeCrossAppLocalMirrors(state);
+  if (pushToApps) {
+    writeCrossAppLocalMirrors(state);
+  }
 
   const user = await getCloudIdentityUser(deps);
   if (!user) {
@@ -766,35 +1139,40 @@ export async function syncSztabToCloud(
       writeSyncRevision(okData.revision);
     }
 
-    // Best-effort cross-app goal alignment notes for each included sport
-    const targetApps = (['biegatak', 'fieldwork', 'cruxlab'] as const).filter(
-      (sport) => state.config.sportDirectives[sport]?.included,
-    );
-    await Promise.all(
-      targetApps.map((toApp) => {
-        const sportSessions = state.sessions.filter((s) => s.sport === toApp);
-        const tier = state.config.sportDirectives[toApp].priorityTier;
-        return fetchFn('/api/coach/notes', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fromApp: 'sztab',
-            toApp,
-            category: 'goal_alignment',
-            priority: tier === 'primary_peak' ? 'high' : 'medium',
-            message: `SZTAB updated week ${state.config.weekStartIso}: ${sportSessions.length} session(s) scheduled (${tier.replace('_', ' ')}).`,
-            context: {
-              weekStartIso: state.config.weekStartIso,
-              sessionCount: sportSessions.length,
-              priorityTier: tier,
-            },
-            dedupeKey: `sztab-plan-${state.config.weekStartIso}-${toApp}`,
-            ttlHours: 168,
-          }),
-        }).catch(() => {});
-      }),
-    );
+    if (pushToApps) {
+      // Propagate approved plan directly to BiegaTak, Fieldwork & CruxLab cloud states
+      await pushApprovedPlanToSiblingAppsCloud(state, fetchFn);
+
+      // Best-effort cross-app goal alignment notes for each included sport
+      const targetApps = (['biegatak', 'fieldwork', 'cruxlab'] as const).filter(
+        (sport) => state.config.sportDirectives[sport]?.included,
+      );
+      await Promise.all(
+        targetApps.map((toApp) => {
+          const sportSessions = state.sessions.filter((s) => s.sport === toApp);
+          const tier = state.config.sportDirectives[toApp].priorityTier;
+          return fetchFn('/api/coach/notes', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fromApp: 'sztab',
+              toApp,
+              category: 'goal_alignment',
+              priority: tier === 'primary_peak' ? 'high' : 'medium',
+              message: `SZTAB updated week ${state.config.weekStartIso}: ${sportSessions.length} session(s) scheduled (${tier.replace('_', ' ')}).`,
+              context: {
+                weekStartIso: state.config.weekStartIso,
+                sessionCount: sportSessions.length,
+                priorityTier: tier,
+              },
+              dedupeKey: `sztab-plan-${state.config.weekStartIso}-${toApp}`,
+              ttlHours: 168,
+            }),
+          }).catch(() => {});
+        }),
+      );
+    }
 
     return {
       signedIn: true,
@@ -842,13 +1220,21 @@ export async function pullSztabFromCloud(
       if (typeof remote?.revision === 'number') {
         writeSyncRevision(remote.revision);
       }
-      if (remote?.state && Array.isArray(remote.state.sessions)) {
-        const merged: SztabPersistedState = normalizeSztabState({
+      if (remote?.state && remote.state.config && Array.isArray(remote.state.sessions)) {
+        const normalizedRemote = normalizeSztabState({
           ...remote.state,
           localApiKeys: local.localApiKeys,
         });
+        const localTs = getStateTimestamp(local);
+        const remoteTs = getStateTimestamp(normalizedRemote);
+        const merged =
+          remoteTs >= localTs
+            ? normalizedRemote
+            : mergeSztabStates(local, normalizedRemote);
         saveLocalSztabState(merged);
-        writeCrossAppLocalMirrors(merged);
+        if (merged.lastApprovedAt) {
+          writeCrossAppLocalMirrors(merged);
+        }
         return {
           state: merged,
           status: {

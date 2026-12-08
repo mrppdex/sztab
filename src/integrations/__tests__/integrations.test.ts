@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  BIEGATAK_COACH_STORE_KEY,
+  CRUXLAB_STORE_KEY,
+  FIELDWORK_ADAPTIVE_KEY,
+  buildBiegatakOrchestratedPlan,
+  buildCruxlabWeekSessions,
+  buildFieldworkOrchestratedSchedule,
   createDemoSnapshotState,
   hydrateCloudSecrets,
+  mergeSztabStates,
   normalizeSztabState,
   pullSztabFromCloud,
   saveCloudSecrets,
   syncSztabToCloud,
+  writeCrossAppLocalMirrors,
 } from '../cloudSync.ts';
 import {
   buildGCalEventBody,
@@ -316,5 +324,115 @@ describe('Cloud Sync API protocol', () => {
     expect(migrated.config.availability[0].anytime).toBe(false);
     expect(migrated.config.availability[1].isIrishBankHoliday).toBe(true);
     expect(migrated.config.availability[1].anytime).toBe(true);
+  });
+
+  it('restores remote sportDirectives and directorPrompt from cloud even when updatedAt is newer than lastApprovedAt', async () => {
+    const remoteState = createDemoSnapshotState('2026-12-07');
+    remoteState.updatedAt = '2026-12-08T12:00:00.000Z';
+    remoteState.config.directorPrompt = 'Keep Wednesday off for travel';
+    remoteState.config.sportDirectives.cruxlab = {
+      sport: 'cruxlab',
+      included: true,
+      priorityTier: 'primary_peak',
+      maxSessionsPerWeek: 4,
+      maxHoursPerWeek: 6.0,
+    };
+
+    const staleLocal = createDemoSnapshotState('2026-12-07');
+    staleLocal.lastApprovedAt = '2026-12-08T08:00:00.000Z';
+    expect(
+      mergeSztabStates(staleLocal, remoteState).config.sportDirectives.cruxlab.maxHoursPerWeek,
+    ).toBe(6.0);
+
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ revision: 7, state: remoteState }),
+    });
+    const res = await pullSztabFromCloud({
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+    expect(res.state.config.sportDirectives.cruxlab.priorityTier).toBe('primary_peak');
+    expect(res.state.config.sportDirectives.cruxlab.maxSessionsPerWeek).toBe(4);
+    expect(res.state.config.directorPrompt).toBe('Keep Wednesday off for travel');
+  });
+
+  it('writes approved plans into BiegaTak, Fieldwork & CruxLab local stores and cloud states', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    demo.lastApprovedAt = '2026-12-08T12:05:00.000Z';
+
+    const btPlan = buildBiegatakOrchestratedPlan(demo);
+    expect(btPlan.orchestratedBy).toBe('sztab');
+    expect(btPlan.sessions.length).toBeGreaterThan(0);
+
+    const fwSched = buildFieldworkOrchestratedSchedule(demo);
+    expect(Object.keys(fwSched).length).toBeGreaterThan(0);
+
+    const cxSessions = buildCruxlabWeekSessions(demo);
+    expect(cxSessions.length).toBeGreaterThan(0);
+    expect(cxSessions[0].orchestratedMeta.orchestratedBy).toBe('sztab');
+
+    // Mock window.localStorage to verify writeCrossAppLocalMirrors patches real sibling keys
+    const storeMap = new Map<string, string>();
+    storeMap.set(BIEGATAK_COACH_STORE_KEY, JSON.stringify({ threads: [], memories: [] }));
+    storeMap.set(FIELDWORK_ADAPTIVE_KEY, JSON.stringify({ version: 2, sessions: [] }));
+    storeMap.set(
+      CRUXLAB_STORE_KEY,
+      JSON.stringify({
+        activePlan: { id: 'p1', weeks: [{ weekNumber: 1, startDate: '2026-12-01', sessions: [] }] },
+      }),
+    );
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+    try {
+      writeCrossAppLocalMirrors(demo);
+      const btSaved = JSON.parse(storeMap.get(BIEGATAK_COACH_STORE_KEY)!);
+      expect(btSaved.orchestratedPlan.id).toBe('sztab-run-2026-12-07');
+      const fwSaved = JSON.parse(storeMap.get(FIELDWORK_ADAPTIVE_KEY)!);
+      expect(Object.keys(fwSaved.orchestratedSchedule).length).toBeGreaterThan(0);
+      const cxSaved = JSON.parse(storeMap.get(CRUXLAB_STORE_KEY)!);
+      expect(cxSaved.activePlan.orchestratedMeta.orchestratedBy).toBe('sztab');
+      expect(cxSaved.activePlan.weeks[0].sessions.length).toBe(cxSessions.length);
+    } finally {
+      delete (globalThis as any).window;
+    }
+
+    // Verify syncSztabToCloud pushes sibling states when pushToApps is true
+    const putUrls: string[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        putUrls.push(url);
+        return { ok: true, status: 200, json: async () => ({ ok: true, revision: 2 }) };
+      }
+      if (url === '/api/sync/state/biegatak') {
+        return { ok: true, status: 200, json: async () => ({ revision: 1, state: { coachStore: {} } }) };
+      }
+      if (url === '/api/sync/state/fieldwork') {
+        return { ok: true, status: 200, json: async () => ({ revision: 1, state: { adaptive: { version: 2 } } }) };
+      }
+      if (url === '/api/sync/state/cruxlab') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ revision: 1, state: { activePlan: { id: 'p1', weeks: [{ weekNumber: 1, sessions: [] }] } } }),
+        };
+      }
+      return { ok: true, status: 201, json: async () => ({ ok: true }) };
+    });
+
+    await syncSztabToCloud(demo, {
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+    expect(putUrls).toContain('/api/sync/state/biegatak');
+    expect(putUrls).toContain('/api/sync/state/fieldwork');
+    expect(putUrls).toContain('/api/sync/state/cruxlab');
   });
 });

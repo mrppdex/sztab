@@ -8,8 +8,12 @@ import {
   CloudDownload,
   CloudUpload,
   Dumbbell,
+  ExternalLink,
   Footprints,
   KeyRound,
+  Link2,
+  Link2Off,
+  MessageSquareText,
   Mountain,
   Play,
   Plus,
@@ -43,6 +47,7 @@ interface CommandDeckProps {
   localApiKeys?: SztabPersistedState['localApiKeys'];
   cloudSignedIn?: boolean;
   cloudSecretsLoaded?: string[];
+  gcalConnected?: boolean;
   isNegotiating: boolean;
   onUpdateSportDirective: (sport: SportId, patch: Partial<SportDirective>) => void;
   onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
@@ -51,9 +56,12 @@ interface CommandDeckProps {
   onAddTargetEvent: (event: Omit<TargetEvent, 'id'>) => void;
   onRemoveTargetEvent: (id: string) => void;
   onUpdateConfig: (patch: Partial<OrchestrationConfig>) => void;
+  onSetDirectorPrompt: (text: string) => void;
   onUpdateApiKeys: (patch: NonNullable<SztabPersistedState['localApiKeys']>) => void;
   onRefreshCloudSecrets?: () => Promise<string[]>;
   onSaveCloudSecrets?: () => Promise<{ ok: boolean; savedKeys: string[]; error?: string }>;
+  onConnectGCal?: () => void;
+  onDisconnectGCal?: () => void;
   onRunRoundTable: () => void;
 }
 
@@ -91,6 +99,7 @@ export function CommandDeck({
   localApiKeys,
   cloudSignedIn = false,
   cloudSecretsLoaded = [],
+  gcalConnected = false,
   isNegotiating,
   onUpdateSportDirective,
   onSetFieldworkSubFocus,
@@ -99,9 +108,12 @@ export function CommandDeck({
   onAddTargetEvent,
   onRemoveTargetEvent,
   onUpdateConfig,
+  onSetDirectorPrompt,
   onUpdateApiKeys,
   onRefreshCloudSecrets,
   onSaveCloudSecrets,
+  onConnectGCal,
+  onDisconnectGCal,
   onRunRoundTable,
 }: CommandDeckProps) {
   const [showKeys, setShowKeys] = useState(false);
@@ -189,6 +201,37 @@ export function CommandDeck({
           <Play className="h-4 w-4 fill-current" aria-hidden="true" />
           <span>{isNegotiating ? 'Convening Coaches…' : 'Run Agent Round-Table'}</span>
         </button>
+      </section>
+
+      {/* Athlete Proposals / Free-Text Brief for AI Director */}
+      <section className="sztab-card p-4 space-y-2" aria-labelledby="director-prompt-heading">
+        <div className="flex items-center justify-between gap-2">
+          <label
+            id="director-prompt-heading"
+            htmlFor="sztab-director-prompt"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+          >
+            <MessageSquareText className="h-3.5 w-3.5 text-[var(--accent-command)]" aria-hidden="true" />
+            <span>Your Proposals &amp; Brief for the AI Director</span>
+          </label>
+          {config.directorPrompt && (
+            <button
+              type="button"
+              onClick={() => onSetDirectorPrompt('')}
+              className="text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <textarea
+          id="sztab-director-prompt"
+          rows={2}
+          value={config.directorPrompt ?? ''}
+          onChange={(e) => onSetDirectorPrompt(e.target.value)}
+          placeholder="Write your proposals, constraints, or workout ideas (e.g., 'Keep Wednesday off for travel, put long run Saturday morning, focus climbing on endurance ARC')…"
+          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+        />
       </section>
 
       {/* Sport Directives Grid */}
@@ -689,17 +732,31 @@ export function CommandDeck({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-2 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 cursor-pointer">
-              <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Google Calendar Sync</span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={config.gcalSyncEnabled}
-                onChange={(e) => onUpdateConfig({ gcalSyncEnabled: e.target.checked })}
-                className="h-4 w-7"
-              />
-            </label>
+            {gcalConnected && onDisconnectGCal ? (
+              <button
+                type="button"
+                onClick={onDisconnectGCal}
+                className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+              >
+                <Link2Off className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>GCal Connected · Disconnect</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!localApiKeys?.gcalClientId?.trim()) {
+                    setShowKeys(true);
+                  } else if (onConnectGCal) {
+                    onConnectGCal();
+                  }
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-blue-500/40 bg-blue-500/12 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 cursor-pointer"
+              >
+                <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Connect Google Calendar</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -773,6 +830,50 @@ export function CommandDeck({
                   </div>
                 );
               })}
+            </div>
+
+            <div className="rounded-xl border border-blue-500/30 bg-blue-500/6 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="text-[var(--text-secondary)] space-y-0.5">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  Google Calendar OAuth Setup
+                </div>
+                <div>
+                  Create a Web Client ID with Authorized JS Origin{' '}
+                  <code className="font-mono-num">
+                    {typeof window !== 'undefined' ? window.location.origin : 'https://www.pawelpiela.com'}
+                  </code>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="https://console.cloud.google.com/apis/credentials"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-500/35 bg-[var(--bg-surface)] px-2.5 py-1 font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-500/10"
+                >
+                  <span>Get OAuth Client ID</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                <a
+                  href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <span>Enable Calendar API</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                {onConnectGCal && Boolean(localApiKeys?.gcalClientId?.trim()) && !gcalConnected && (
+                  <button
+                    type="button"
+                    onClick={onConnectGCal}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                  >
+                    <Link2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Connect Now</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

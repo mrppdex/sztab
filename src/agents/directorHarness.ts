@@ -18,9 +18,14 @@ import type {
   SztabSession,
   TimeSlot,
 } from '../types/sztab.ts';
-import { proposeBiegatakSessions } from './biegatakAdapter.ts';
+import { proposeBiegatakSessions, validateBiegatakWorkoutSteps } from './biegatakAdapter.ts';
 import { proposeCruxlabSessions } from './cruxlabAdapter.ts';
-import { proposeFieldworkSessions } from './fieldworkAdapter.ts';
+import {
+  filterToFieldworkLibrary,
+  loadFieldworkExerciseLibrary,
+  proposeFieldworkSessions,
+  type FieldworkExerciseLibrary,
+} from './fieldworkAdapter.ts';
 
 function computePlanDiff(
   beforeSessions: SztabSession[],
@@ -184,6 +189,8 @@ function sanitizeAiSessions(
   rawSessions: NonNullable<AiOrchestrationPayload['sessions']>,
   config: OrchestrationConfig,
   busyBlocks: CalendarBusyBlock[],
+  draftSessions: SztabSession[],
+  fieldworkLibrary: FieldworkExerciseLibrary,
 ): SztabSession[] {
   const validSports: SportId[] = ['biegatak', 'fieldwork', 'cruxlab'];
   const validSlots: TimeSlot[] = ['lunch', 'evening', 'anytime'];
@@ -195,6 +202,13 @@ function sanitizeAiSessions(
     if (!sport) return;
     const dir = config.sportDirectives[sport];
     if (!dir || !dir.included || dir.priorityTier === 'excluded') return;
+
+    const draftMatch =
+      (raw.id ? draftSessions.find((d) => d.id === raw.id) : undefined) ??
+      draftSessions.find((d) => d.sport === sport && d.category === raw.category) ??
+      draftSessions.filter((d) => d.sport === sport)[
+        built.filter((b) => b.sport === sport).length
+      ];
 
     const date =
       typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date)
@@ -213,6 +227,27 @@ function sanitizeAiSessions(
     const rpe = Math.max(1, Math.min(10, Math.round(Number(raw.rpe) || 6)));
     const sl = raw.systemLoad ?? {};
     const totalTss = Math.max(15, Math.min(200, Math.round(Number(sl.totalTss) || durationMin * 0.9)));
+    const title = String(raw.title || `${sport} session`).trim().slice(0, 90);
+
+    let exercises: string[] | undefined = Array.isArray(raw.exercises)
+      ? raw.exercises.map((e) => String(e)).filter(Boolean).slice(0, 8)
+      : draftMatch?.exercises;
+    let exerciseIds: string[] | undefined = draftMatch?.exerciseIds;
+
+    if (sport === 'fieldwork') {
+      const validated = filterToFieldworkLibrary(
+        exercises,
+        fieldworkLibrary,
+        draftMatch?.exercises,
+      );
+      exercises = validated.exercises;
+      exerciseIds = validated.exerciseIds;
+    }
+
+    const intervalsSteps =
+      sport === 'biegatak' && draftMatch?.intervalsSteps
+        ? validateBiegatakWorkoutSteps(draftMatch.intervalsSteps, title).steps
+        : draftMatch?.intervalsSteps;
 
     built.push({
       id:
@@ -224,9 +259,11 @@ function sanitizeAiSessions(
       slot,
       startTime,
       durationMin,
-      title: String(raw.title || `${sport} session`).trim().slice(0, 90),
-      subtitle: `${SPEAKER_LABELS[sport]} · AI Orchestrated`,
-      category: String(raw.category || 'general').trim().slice(0, 40),
+      title,
+      subtitle: draftMatch?.subtitle ?? `${SPEAKER_LABELS[sport]} · AI Orchestrated`,
+      category: String(raw.category || draftMatch?.category || 'general').trim().slice(0, 40),
+      fieldworkPlanId: draftMatch?.fieldworkPlanId,
+      harnessUsed: draftMatch?.harnessUsed ?? 'director-ai',
       intensity,
       rpe,
       systemLoad: {
@@ -239,9 +276,9 @@ function sanitizeAiSessions(
       rationale: String(raw.rationale || 'Orchestrated by SZTAB AI Director.').trim(),
       priorityTier: dir.priorityTier,
       deepLink: SPORT_DEEP_LINKS[sport],
-      exercises: Array.isArray(raw.exercises)
-        ? raw.exercises.map((e) => String(e)).filter(Boolean).slice(0, 8)
-        : undefined,
+      intervalsSteps,
+      exercises,
+      exerciseIds,
       syncStatus: 'staged',
     });
   });
@@ -253,6 +290,7 @@ function buildOrchestrationPrompt(
   config: OrchestrationConfig,
   draftSessions: SztabSession[],
   busyBlocks: CalendarBusyBlock[],
+  fieldworkLibrary: FieldworkExerciseLibrary,
 ): { system: string; user: string } {
   const system = `You are the Head-Coach Director of SZTAB, orchestrating a 3-sport weekly training plan across BiegaTak (running), Fieldwork (strength), and CruxLab (climbing).
 You MUST strictly obey EVERY rule below:
@@ -267,6 +305,8 @@ You MUST strictly obey EVERY rule below:
    - Avoid heavy eccentric lower-body Fieldwork within 36h before a high-intensity or long BiegaTak run.
    - Avoid stacking two high-intensity sessions <16h apart.
    - Avoid Google Calendar busy blocks.
+5. ATHLETE PROPOSALS & DIRECTIVES: If \`athleteProposals\` is provided in the input JSON, treat the athlete's written proposals, constraints, and workout ideas as HIGH-PRIORITY instructions (while honoring safety guardrails and slot/Irish-holiday rules), and explicitly address them in the negotiation turns and summary.
+6. DOMAIN HARNESS & FIELDWORK LIBRARY FIDELITY: BiegaTak and Fieldwork sessions in \`baselineDraftSessions\` were generated by each sport's own Coach Harness & memory. Preserve BiegaTak's memory-grounded paces/HR zones, and for Fieldwork sessions ONLY use exercises from \`fieldworkExerciseLibrary\` — NEVER invent exercises outside Fieldwork's library.
 Keep each rationale to 1 concise sentence and include 3–5 concise negotiation turns.
 Return ONLY valid JSON matching this exact schema (top-level key MUST be "sessions"):
 {
@@ -298,11 +338,14 @@ Return ONLY valid JSON matching this exact schema (top-level key MUST be "sessio
       weekStartIso: config.weekStartIso,
       doubleDayAllowed: config.doubleDayAllowed,
       fieldworkSubFocus: config.fieldworkSubFocus,
+      athleteProposals: config.directorPrompt?.trim() || undefined,
       sportDirectives: config.sportDirectives,
       availability: config.availability,
       targetEvents: config.targetEvents,
       busyBlocks,
+      fieldworkExerciseLibrary: fieldworkLibrary.catalog.map((e) => e.name),
       baselineDraftSessions: draftSessions.map((s) => ({
+        id: s.id,
         sport: s.sport,
         date: s.date,
         slot: s.slot,
@@ -311,6 +354,8 @@ Return ONLY valid JSON matching this exact schema (top-level key MUST be "sessio
         title: s.title,
         category: s.category,
         intensity: s.intensity,
+        exercises: s.exercises,
+        harnessUsed: s.harnessUsed,
         totalTss: s.systemLoad.totalTss,
       })),
     },
@@ -333,11 +378,17 @@ async function callAiDirector(
   config: OrchestrationConfig,
   draftSessions: SztabSession[],
   busyBlocks: CalendarBusyBlock[],
+  fieldworkLibrary: FieldworkExerciseLibrary,
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<AiCallResult> {
   const t0 = Date.now();
-  const { system, user } = buildOrchestrationPrompt(config, draftSessions, busyBlocks);
+  const { system, user } = buildOrchestrationPrompt(
+    config,
+    draftSessions,
+    busyBlocks,
+    fieldworkLibrary,
+  );
 
   if (config.aiProvider === 'deepseek') {
     const key = apiKeys?.deepseek?.trim();
@@ -503,18 +554,27 @@ export async function runDirectorRoundTable(
   const now = () => new Date().toISOString();
   const trace: NegotiationTurn[] = [];
 
+  const briefNote = config.directorPrompt?.trim()
+    ? ` Athlete brief: "${config.directorPrompt.trim()}".`
+    : '';
   trace.push({
     id: 'turn-0-director',
     round: 1,
     speaker: 'director',
     speakerLabel: 'Head-Coach Director',
     stance: 'propose',
-    message: `Opening Round-Table for week ${config.weekStartIso}. Caps: BiegaTak=${config.sportDirectives.biegatak.maxSessionsPerWeek}x/${config.sportDirectives.biegatak.maxHoursPerWeek}h (${config.sportDirectives.biegatak.priorityTier}), Fieldwork=${config.sportDirectives.fieldwork.maxSessionsPerWeek}x/${config.sportDirectives.fieldwork.maxHoursPerWeek}h (${config.fieldworkSubFocus}), CruxLab=${config.sportDirectives.cruxlab.maxSessionsPerWeek}x/${config.sportDirectives.cruxlab.maxHoursPerWeek}h (${config.sportDirectives.cruxlab.priorityTier}).`,
+    message: `Opening Round-Table for week ${config.weekStartIso}. Targets: BiegaTak=${config.sportDirectives.biegatak.maxSessionsPerWeek}x/${config.sportDirectives.biegatak.maxHoursPerWeek}h (${config.sportDirectives.biegatak.priorityTier}), Fieldwork=${config.sportDirectives.fieldwork.maxSessionsPerWeek}x/${config.sportDirectives.fieldwork.maxHoursPerWeek}h (${config.fieldworkSubFocus}), CruxLab=${config.sportDirectives.cruxlab.maxSessionsPerWeek}x/${config.sportDirectives.cruxlab.maxHoursPerWeek}h (${config.sportDirectives.cruxlab.priorityTier}).${briefNote}`,
     timestamp: now(),
   });
 
-  // Round 1: Domain Proposals (respecting availability, Lunch/Evening/Anytime, and session/hour budgets)
-  const biegatakRes = await proposeBiegatakSessions(config, [], busyBlocks);
+  // Round 1: Domain Proposals (each domain runs its own coach harness, memories & library)
+  const biegatakRes = await proposeBiegatakSessions(
+    config,
+    [],
+    busyBlocks,
+    apiKeys,
+    fetchImpl,
+  );
   trace.push({
     id: 'turn-1-biegatak',
     round: 1,
@@ -538,10 +598,13 @@ export async function runDirectorRoundTable(
     timestamp: now(),
   });
 
+  const fieldworkLibrary = await loadFieldworkExerciseLibrary();
   const fieldworkRes = await proposeFieldworkSessions(
     config,
     [...biegatakRes.sessions, ...cruxlabRes.sessions],
     busyBlocks,
+    apiKeys,
+    fetchImpl,
   );
   trace.push({
     id: 'turn-1-fieldwork',
@@ -672,12 +735,25 @@ export async function runDirectorRoundTable(
   let aiSummary: string | undefined;
 
   if (config.aiProvider === 'deepseek' || config.aiProvider === 'gemini') {
-    const aiRes = await callAiDirector(config, combined, busyBlocks, apiKeys, fetchImpl);
+    const aiRes = await callAiDirector(
+      config,
+      combined,
+      busyBlocks,
+      fieldworkLibrary,
+      apiKeys,
+      fetchImpl,
+    );
     aiLatencyMs = aiRes.latencyMs;
     aiModelUsed = aiRes.modelUsed;
 
     if (aiRes.ok && aiRes.payload?.sessions) {
-      const sanitized = sanitizeAiSessions(aiRes.payload.sessions, config, busyBlocks);
+      const sanitized = sanitizeAiSessions(
+        aiRes.payload.sessions,
+        config,
+        busyBlocks,
+        combined,
+        fieldworkLibrary,
+      );
       if (sanitized.length > 0) {
         combined = sanitized;
         edges = analyzeCausalEdges(combined);

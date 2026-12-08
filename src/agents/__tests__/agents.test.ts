@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
+import {
+  proposeBiegatakSessions,
+  validateBiegatakWorkoutSteps,
+} from '../biegatakAdapter.ts';
 import { proposeCruxlabSessions } from '../cruxlabAdapter.ts';
 import { extractJsonObject, runDirectorRoundTable } from '../directorHarness.ts';
-import { proposeFieldworkSessions, resolveEffectiveFieldworkSubFocus } from '../fieldworkAdapter.ts';
+import {
+  filterToFieldworkLibrary,
+  loadFieldworkExerciseLibrary,
+  proposeFieldworkSessions,
+  resolveEffectiveFieldworkSubFocus,
+} from '../fieldworkAdapter.ts';
 import { analyzeCausalEdges } from '../../engine/interference.ts';
 import { createDemoSnapshotState } from '../../integrations/cloudSync.ts';
 
@@ -108,6 +117,7 @@ describe('domain adapters & director round-table', () => {
       ...demo.config,
       aiProvider: 'deepseek' as const,
       aiModel: 'deepseek-chat',
+      directorPrompt: 'Keep Wednesday off for travel',
       sportDirectives: {
         ...demo.config.sportDirectives,
         biegatak: {
@@ -123,70 +133,94 @@ describe('domain adapters & director round-table', () => {
       },
     };
 
-    const mockFetch = vi.fn().mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                summary: 'AI Director scheduled 2 focused runs and 1 strength session around lunch and evening windows.',
-                negotiation: [
-                  {
-                    round: 2,
-                    speaker: 'director',
-                    stance: 'approve',
-                    message: 'Balanced Tuesday lunch threshold with Friday evening strength.',
-                  },
-                ],
-                sessions: [
-                  {
-                    id: 'ai-run-1',
-                    sport: 'biegatak',
-                    date: '2026-12-08',
-                    slot: 'lunch',
-                    startTime: '12:30',
-                    durationMin: 75, // Exceeds 60m lunch cap -> enforcer should clamp to <=60m
-                    title: 'AI Threshold Cruise',
-                    category: 'threshold',
-                    intensity: 'high',
-                    rpe: 7,
-                    rationale: 'Lunch tempo.',
-                    systemLoad: { totalTss: 70 },
-                  },
-                  {
-                    id: 'ai-run-2',
-                    sport: 'biegatak',
-                    date: '2026-12-13',
-                    slot: 'anytime',
-                    startTime: '09:30',
-                    durationMin: 60,
-                    title: 'AI Sunday Aerobic Run',
-                    category: 'easy_run',
-                    intensity: 'low',
-                    rpe: 4,
-                    rationale: 'Sunday anytime run.',
-                    systemLoad: { totalTss: 50 },
-                  },
-                  {
-                    id: 'ai-climb-should-drop',
-                    sport: 'cruxlab', // Excluded -> enforcer must drop
-                    date: '2026-12-09',
-                    slot: 'evening',
-                    startTime: '18:30',
-                    durationMin: 60,
-                    title: 'Should Be Dropped',
-                    category: 'bouldering',
-                    intensity: 'moderate',
-                    rpe: 6,
-                    rationale: 'Excluded sport',
-                  },
-                ],
-              }),
-            },
-          },
-        ],
-      }),
+    const directorPayloads: any[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const bodyStr = String(init?.body || '');
+      if (bodyStr.includes('Head-Coach Director of SZTAB')) {
+        directorPayloads.push(JSON.parse(bodyStr));
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'AI Director scheduled 2 focused runs and 1 strength session around lunch and evening windows.',
+                    negotiation: [
+                      {
+                        round: 2,
+                        speaker: 'director',
+                        stance: 'approve',
+                        message: 'Balanced Tuesday lunch threshold with Friday evening strength.',
+                      },
+                    ],
+                    sessions: [
+                      {
+                        id: 'ai-run-1',
+                        sport: 'biegatak',
+                        date: '2026-12-08',
+                        slot: 'lunch',
+                        startTime: '12:30',
+                        durationMin: 75, // Exceeds 60m lunch cap -> enforcer should clamp to <=60m
+                        title: 'AI Threshold Cruise',
+                        category: 'threshold',
+                        intensity: 'high',
+                        rpe: 7,
+                        rationale: 'Lunch tempo.',
+                        systemLoad: { totalTss: 70 },
+                      },
+                      {
+                        id: 'ai-run-2',
+                        sport: 'biegatak',
+                        date: '2026-12-13',
+                        slot: 'anytime',
+                        startTime: '09:30',
+                        durationMin: 60,
+                        title: 'AI Sunday Aerobic Run',
+                        category: 'easy_run',
+                        intensity: 'low',
+                        rpe: 4,
+                        rationale: 'Sunday anytime run.',
+                        systemLoad: { totalTss: 50 },
+                      },
+                      {
+                        id: 'ai-fw-1',
+                        sport: 'fieldwork',
+                        date: '2026-12-11',
+                        slot: 'evening',
+                        startTime: '18:30',
+                        durationMin: 45,
+                        title: 'Library-Filtered Strength',
+                        category: 'strength_upper',
+                        intensity: 'moderate',
+                        rpe: 6,
+                        exercises: ['Trap Bar Deadlift 3x5', 'Push-up (4x10)', 'Seated band row (4x12)'],
+                        rationale: 'Non-library exercise should be stripped.',
+                        systemLoad: { totalTss: 42 },
+                      },
+                      {
+                        id: 'ai-climb-should-drop',
+                        sport: 'cruxlab', // Excluded -> enforcer must drop
+                        date: '2026-12-09',
+                        slot: 'evening',
+                        startTime: '18:30',
+                        durationMin: 60,
+                        title: 'Should Be Dropped',
+                        category: 'bouldering',
+                        intensity: 'moderate',
+                        rpe: 6,
+                        rationale: 'Excluded sport',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      // BiegaTak / Fieldwork inner calls fall back to deterministic harnesses cleanly
+      return { ok: false, status: 503, text: async () => 'mock fallback' };
     });
 
     const proposal = await runDirectorRoundTable(
@@ -197,9 +231,12 @@ describe('domain adapters & director round-table', () => {
       mockFetch as unknown as typeof fetch,
     );
 
-    const reqInit = mockFetch.mock.calls[0]?.[1] as RequestInit;
-    const reqBody = JSON.parse(String(reqInit.body));
+    const reqBody = directorPayloads[0];
+    expect(reqBody).toBeDefined();
     expect(reqBody.max_tokens).toBe(393216);
+    expect(reqBody.messages[1].content).toContain('Keep Wednesday off for travel');
+    expect(reqBody.messages[1].content).toContain('fieldworkExerciseLibrary');
+    expect(proposal.negotiationTrace[0].message).toContain('Keep Wednesday off for travel');
 
     expect(proposal.aiUsed).toBe(true);
     expect(proposal.aiModelUsed).toBe('deepseek-chat');
@@ -207,6 +244,10 @@ describe('domain adapters & director round-table', () => {
     expect(proposal.proposedSessions.some((s) => s.sport === 'cruxlab')).toBe(false);
     const lunchRun = proposal.proposedSessions.find((s) => s.id === 'ai-run-1')!;
     expect(lunchRun.durationMin).toBeLessThanOrEqual(60);
+    const fwSession = proposal.proposedSessions.find((s) => s.sport === 'fieldwork')!;
+    expect(fwSession.exercises?.some((e) => e.includes('Trap Bar'))).toBe(false);
+    expect(fwSession.exercises?.some((e) => e.includes('Push-up'))).toBe(true);
+    expect(fwSession.exerciseIds?.length).toBeGreaterThan(0);
   });
 
   it('reports explicit fallback reason when DeepSeek is selected without an API key', async () => {
@@ -258,7 +299,7 @@ describe('domain adapters & director round-table', () => {
       aiProvider: 'deepseek' as const,
       aiModel: 'deepseek-reasoner',
     };
-    const mockFetch = vi.fn().mockResolvedValueOnce({
+    const mockFetch = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({
         choices: [
@@ -314,6 +355,154 @@ describe('domain adapters & director round-table', () => {
     expect(totalMin).toBe(180);
     for (const s of proposal.proposedSessions) {
       if (s.slot === 'lunch') expect(s.durationMin).toBeLessThanOrEqual(60);
+    }
+  });
+
+  it('runs Fieldwork real coach harness and strictly enforces 149-exercise library', async () => {
+    const library = await loadFieldworkExerciseLibrary();
+    expect(library.catalog.length).toBeGreaterThanOrEqual(140);
+
+    const filtered = filterToFieldworkLibrary(
+      ['Trap Bar Deadlift 3x5', 'Bulgarian split squat (3x6)', 'Dead bug 3x12'],
+      library,
+    );
+    expect(filtered.droppedCount).toBe(1);
+    expect(filtered.exerciseIds).toEqual(['bulgarian-split-squat', 'dead-bug']);
+
+    const demo = createDemoSnapshotState('2026-12-07');
+    const fwRes = await proposeFieldworkSessions(demo.config, []);
+    expect(fwRes.harnessUsed).toBe('fieldwork-coach-harness');
+    expect(fwRes.sessions.length).toBeGreaterThan(0);
+    for (const s of fwRes.sessions) {
+      expect(s.exerciseIds?.length).toBeGreaterThan(0);
+      for (const exId of s.exerciseIds ?? []) {
+        expect(library.byId.has(exId)).toBe(true);
+      }
+    }
+  });
+
+  it('loads BiegaTak memories into BiegaTak Coach Agent and validates Intervals.icu/LTHR steps', async () => {
+    const validated = validateBiegatakWorkoutSteps(
+      [
+        {
+          type: 'warmup',
+          durationSec: 600,
+          targetHrZone: '145 bpm',
+          targetPace: '5:30/km',
+          description: 'Warmup',
+        },
+        {
+          type: 'work',
+          durationSec: 1200,
+          targetPace: '4:15/km',
+          targetHrZone: '95% LTHR',
+          description: 'Threshold',
+        },
+      ],
+      'Threshold Run',
+    );
+    expect(validated.steps[0].targetHrZone).toContain('% LTHR');
+    expect(validated.steps[0].targetPace).toBeUndefined();
+    expect(validated.steps[1].targetPace).toBe('4:15/km');
+    expect(validated.steps[1].targetHrZone).toBeUndefined();
+
+    // Mock window.localStorage with BiegaTak memories
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      'biegatak.snapshotCoachStore.v1',
+      JSON.stringify({
+        profile: {
+          athleteName: 'Pawel',
+          vdot: 51,
+          physiology: { lthr: 174, easyHrCapPctLthr: 88, thresholdPaceMps: 4.0 },
+        },
+        memories: [
+          { id: 1, category: 'injury', fact: 'Keep easy runs strictly <=88% LTHR after left Achilles tightness' },
+        ],
+      }),
+    );
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+
+    try {
+      const demo = createDemoSnapshotState('2026-12-07');
+      const cfg = {
+        ...demo.config,
+        aiProvider: 'deepseek' as const,
+        aiModel: 'deepseek-chat',
+        sportDirectives: {
+          ...demo.config.sportDirectives,
+          biegatak: {
+            ...demo.config.sportDirectives.biegatak,
+            maxSessionsPerWeek: 2,
+            maxHoursPerWeek: 2.0,
+          },
+        },
+      };
+
+      let capturedUserPrompt = '';
+      const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        if (String(url).includes('deepseek.com')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          capturedUserPrompt = body.messages?.[1]?.content || '';
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      note: 'BiegaTak Coach scheduled 2 runs respecting Achilles memory.',
+                      sessions: [
+                        {
+                          date: '2026-12-08',
+                          slot: 'lunch',
+                          durationMin: 55,
+                          title: 'Threshold Cruise',
+                          category: 'threshold',
+                          intensity: 'high',
+                          rpe: 7,
+                          rationale: 'Threshold on Tuesday lunch.',
+                        },
+                        {
+                          date: '2026-12-13',
+                          slot: 'anytime',
+                          durationMin: 65,
+                          title: 'Easy Long Run',
+                          category: 'long_run',
+                          intensity: 'low',
+                          rpe: 4,
+                          rationale: 'Protected <=88% LTHR per Achilles memory.',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+
+      const res = await proposeBiegatakSessions(
+        cfg,
+        [],
+        [],
+        { deepseek: 'sk-test' },
+        mockFetch as unknown as typeof fetch,
+      );
+      expect(res.harnessUsed).toBe('biegatak-coach-harness');
+      expect(res.sessions).toHaveLength(2);
+      expect(capturedUserPrompt).toContain('left Achilles tightness');
+    } finally {
+      delete (globalThis as any).window;
     }
   });
 });

@@ -55,6 +55,9 @@ export interface SztabSession {
   deepLink: string;
   intervalsSteps?: IntervalsWorkoutStep[];
   exercises?: string[];
+  exerciseIds?: string[];
+  fieldworkPlanId?: string;
+  harnessUsed?: string;
   gcalEventId?: string;
   syncStatus: 'draft' | 'staged' | 'synced' | 'modified';
   completed?: boolean;
@@ -99,6 +102,7 @@ export interface OrchestrationConfig {
   targetEvents: TargetEvent[];
   aiProvider: AiProviderMode;
   aiModel: string;
+  directorPrompt?: string;
   gcalSyncEnabled: boolean;
   gcalCalendarId?: string;
 }
@@ -252,6 +256,7 @@ export interface SztabPersistedState {
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
   lastApprovedAt?: string;
+  updatedAt?: string;
   gcalLastSyncAt?: string;
   localApiKeys?: {
     deepseek?: string;

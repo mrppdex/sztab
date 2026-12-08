@@ -13,6 +13,298 @@ import type {
   TimeSlot,
 } from '../types/sztab.ts';
 
+export interface FieldworkLibraryEntry {
+  id: string;
+  name: string;
+  category?: string;
+  pattern?: string;
+}
+
+export interface FieldworkExerciseLibrary {
+  catalog: FieldworkLibraryEntry[];
+  byId: Map<string, FieldworkLibraryEntry>;
+  byNameLower: Map<string, FieldworkLibraryEntry>;
+  fromLiveEngine: boolean;
+}
+
+const FALLBACK_FIELDWORK_CATALOG: FieldworkLibraryEntry[] = [
+  { id: 'bulgarian-split-squat', name: 'Bulgarian split squat', pattern: 'squat' },
+  { id: 'single-leg-deadlift', name: 'Single-leg deadlift', pattern: 'hinge' },
+  { id: 'nordic-hamstring', name: 'Nordic hamstring eccentric', pattern: 'hinge' },
+  { id: 'bent-knee-calf-raise', name: 'Bent-knee calf raise', pattern: 'hinge' },
+  { id: 'copenhagen-plank', name: 'Copenhagen adductor plank', pattern: 'core' },
+  { id: 'single-leg-bridge', name: 'Single-leg bridge', pattern: 'hinge' },
+  { id: 'calf-raise', name: 'Calf raise', pattern: 'hinge' },
+  { id: 'side-lying-hip-abduction', name: 'Side-lying hip abduction', pattern: 'core' },
+  { id: 'pogo-hop', name: 'Low pogo hops', pattern: 'conditioning' },
+  { id: 'reverse-lunge', name: 'Reverse lunge', pattern: 'squat' },
+  { id: 'lateral-lunge', name: 'Lateral lunge', pattern: 'squat' },
+  { id: 'bodyweight-squat', name: 'Bodyweight squat', pattern: 'squat' },
+  { id: 'good-morning', name: 'Bodyweight good morning', pattern: 'hinge' },
+  { id: 'hamstring-walkout', name: 'Hamstring walkout', pattern: 'hinge' },
+  { id: 'push-up', name: 'Push-up', pattern: 'push' },
+  { id: 'pike-push-up', name: 'Pike push-up', pattern: 'push' },
+  { id: 'scapular-push-up', name: 'Scapular push-up', pattern: 'push' },
+  { id: 'scapular-pull-up', name: 'Scapular pull-up', pattern: 'pull' },
+  { id: 'prone-w-pull', name: 'Prone W pull', pattern: 'pull' },
+  { id: 'prone-t-raise', name: 'Prone T raise', pattern: 'pull' },
+  { id: 'band-row', name: 'Seated band row', pattern: 'pull' },
+  { id: 'lock-off-pull-up', name: '90° lock-off pull-up', pattern: 'pull' },
+  { id: 'tuck-hollow-hold', name: 'Tuck hollow hold', pattern: 'core' },
+  { id: 'hanging-knee-to-bar', name: 'Hanging knee-to-bar raise', pattern: 'core' },
+  { id: 'forearm-plank', name: 'Forearm plank', pattern: 'core' },
+  { id: 'side-plank', name: 'Side plank', pattern: 'core' },
+  { id: 'dead-bug', name: 'Dead bug', pattern: 'core' },
+  { id: 'bird-dog', name: 'Bird dog', pattern: 'core' },
+  { id: 'open-book', name: 'Open book', pattern: 'mobility' },
+  { id: 'ankle-rock', name: 'Ankle rocks', pattern: 'mobility' },
+  { id: 'wrist-rock', name: 'Wrist rocks', pattern: 'mobility' },
+  { id: 'hip-flexor-stretch', name: 'Half-kneeling hip flexor stretch', pattern: 'mobility' },
+  { id: 'supine-hamstring-stretch', name: 'Supine hamstring stretch', pattern: 'mobility' },
+  { id: 'forearm-release', name: 'Forearm release', pattern: 'mobility' },
+  { id: 'arm-circles', name: 'Arm circles', pattern: 'mobility' },
+  { id: 'childs-pose', name: 'Child’s pose', pattern: 'mobility' },
+];
+
+let cachedLibrary: FieldworkExerciseLibrary | null = null;
+
+async function tryImportModule(urls: string[]): Promise<any | null> {
+  for (const url of urls) {
+    try {
+      return await import(/* @vite-ignore */ url);
+    } catch {
+      // Try next path
+    }
+  }
+  return null;
+}
+
+async function loadFieldworkOrchestrator(): Promise<{
+  proposeFieldworkMicrocycle: (
+    directive?: Record<string, unknown>,
+    fieldworkState?: Record<string, unknown>,
+    peerContext?: Record<string, unknown>,
+  ) => Promise<any>;
+} | null> {
+  const isBrowser = typeof window !== 'undefined';
+  const urls = isBrowser
+    ? ['/strength/coach/orchestrator.mjs', '../strength/coach/orchestrator.mjs']
+    : [
+        new URL('../../../strength/coach/orchestrator.mjs', import.meta.url).href,
+        ...(typeof process !== 'undefined' && process.cwd
+          ? [
+              `file://${process.cwd()}/../strength/coach/orchestrator.mjs`,
+              `file://${process.cwd()}/strength/coach/orchestrator.mjs`,
+            ]
+          : []),
+      ];
+  const mod = await tryImportModule(urls);
+  return typeof mod?.proposeFieldworkMicrocycle === 'function' ? mod : null;
+}
+
+async function loadFieldworkEngine(): Promise<{
+  getExerciseCatalog: () => FieldworkLibraryEntry[];
+} | null> {
+  const isBrowser = typeof window !== 'undefined';
+  const urls = isBrowser
+    ? ['/strength/engine.mjs', '../strength/engine.mjs']
+    : [
+        new URL('../../../strength/engine.mjs', import.meta.url).href,
+        ...(typeof process !== 'undefined' && process.cwd
+          ? [
+              `file://${process.cwd()}/../strength/engine.mjs`,
+              `file://${process.cwd()}/strength/engine.mjs`,
+            ]
+          : []),
+      ];
+  const mod = await tryImportModule(urls);
+  return typeof mod?.getExerciseCatalog === 'function' ? mod : null;
+}
+
+function buildLibraryIndex(
+  catalog: FieldworkLibraryEntry[],
+  fromLiveEngine: boolean,
+): FieldworkExerciseLibrary {
+  const byId = new Map<string, FieldworkLibraryEntry>();
+  const byNameLower = new Map<string, FieldworkLibraryEntry>();
+  for (const entry of catalog) {
+    if (!entry?.id || !entry?.name) continue;
+    byId.set(entry.id.toLowerCase(), entry);
+    byNameLower.set(entry.name.trim().toLowerCase(), entry);
+  }
+  return { catalog, byId, byNameLower, fromLiveEngine };
+}
+
+export async function loadFieldworkExerciseLibrary(): Promise<FieldworkExerciseLibrary> {
+  if (cachedLibrary?.fromLiveEngine) return cachedLibrary;
+  const engine = await loadFieldworkEngine();
+  if (engine) {
+    try {
+      const liveCatalog = engine.getExerciseCatalog();
+      if (Array.isArray(liveCatalog) && liveCatalog.length > 0) {
+        cachedLibrary = buildLibraryIndex(liveCatalog, true);
+        return cachedLibrary;
+      }
+    } catch {
+      // Fall back to static catalog
+    }
+  }
+  if (!cachedLibrary) {
+    cachedLibrary = buildLibraryIndex(FALLBACK_FIELDWORK_CATALOG, false);
+  }
+  return cachedLibrary;
+}
+
+function extractExerciseBaseAndDose(raw: string): { base: string; dose: string } {
+  const trimmed = String(raw || '').trim();
+  // Match "Name — 3x6" or "Name – 3x10" or "Name: 3x10"
+  const dashMatch = trimmed.match(/^(.+?)\s+[—–:]\s+(.+)$/);
+  if (dashMatch) {
+    return { base: dashMatch[1].trim(), dose: dashMatch[2].trim() };
+  }
+  // Match "Name (3x6)"
+  const parenMatch = trimmed.match(/^(.+?)\s+\(([^)]+)\)$/);
+  if (parenMatch) {
+    return { base: parenMatch[1].trim(), dose: parenMatch[2].trim() };
+  }
+  // Match "Name 3x6" or "Name 4x30s"
+  const repMatch = trimmed.match(/^(.+?)\s+(\d+\s*x\s*\d+.*)$/i);
+  if (repMatch) {
+    return { base: repMatch[1].trim(), dose: repMatch[2].trim() };
+  }
+  return { base: trimmed, dose: '' };
+}
+
+export function filterToFieldworkLibrary(
+  rawExercises: string[] | undefined,
+  library: FieldworkExerciseLibrary,
+  fallbackExercises: string[] = ['Bulgarian split squat 3x6', 'Single-leg deadlift 3x8', 'Copenhagen adductor plank 3x25s'],
+): { exercises: string[]; exerciseIds: string[]; droppedCount: number } {
+  const matched: string[] = [];
+  const exerciseIds: string[] = [];
+  let droppedCount = 0;
+
+  for (const raw of rawExercises ?? []) {
+    const { base, dose } = extractExerciseBaseAndDose(raw);
+    if (!base) continue;
+    const key = base.toLowerCase();
+    const hit = library.byId.get(key) ?? library.byNameLower.get(key);
+    if (!hit) {
+      droppedCount += 1;
+      continue;
+    }
+    if (!exerciseIds.includes(hit.id)) {
+      exerciseIds.push(hit.id);
+    }
+    matched.push(dose ? `${hit.name} (${dose})` : hit.name);
+  }
+
+  if (matched.length > 0) {
+    return { exercises: matched, exerciseIds, droppedCount };
+  }
+
+  // Validate fallbackExercises through the same library
+  const fbMatched: string[] = [];
+  const fbIds: string[] = [];
+  for (const fb of fallbackExercises) {
+    const { base, dose } = extractExerciseBaseAndDose(fb);
+    const key = base.toLowerCase();
+    const hit = library.byId.get(key) ?? library.byNameLower.get(key);
+    if (hit) {
+      if (!fbIds.includes(hit.id)) fbIds.push(hit.id);
+      fbMatched.push(dose ? `${hit.name} (${dose})` : hit.name);
+    }
+  }
+  return {
+    exercises: fbMatched.length > 0 ? fbMatched : [library.catalog[0]?.name || 'Bodyweight squat'],
+    exerciseIds: fbIds.length > 0 ? fbIds : [library.catalog[0]?.id || 'bodyweight-squat'],
+    droppedCount,
+  };
+}
+
+function readLocalJson(key: string): any {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadFieldworkStateAndMemory(
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  fieldworkState: Record<string, unknown>;
+  peerContext: Record<string, unknown>;
+  memoryCount: number;
+}> {
+  let adaptive = readLocalJson('fieldwork.adaptive.v2');
+  const checkIn = readLocalJson('fieldwork.checkin') ?? readLocalJson('fieldwork.checkIn');
+  const setup = readLocalJson('fieldwork.setup');
+  let coachHistory = readLocalJson('fieldwork.coachHistory');
+  const gearMode = readLocalJson('fieldwork.gearMode');
+  const equipmentIds = readLocalJson('fieldwork.equipmentIds');
+
+  let peerContext: Record<string, unknown> = {};
+
+  if (typeof window !== 'undefined' && typeof fetchImpl === 'function') {
+    if (!adaptive) {
+      try {
+        const res = await fetchImpl('/api/sync/state/fieldwork', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as { state?: Record<string, any> } | null;
+          if (data?.state) {
+            adaptive = data.state.adaptive ?? adaptive;
+            if (!coachHistory && Array.isArray(data.state.coachHistory)) {
+              coachHistory = data.state.coachHistory;
+            }
+          }
+        }
+      } catch {
+        // Offline / unauthenticated fallback
+      }
+    }
+
+    try {
+      const ctxRes = await fetchImpl('/api/coach/context?app=fieldwork&days=14', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (ctxRes.ok) {
+        const ctxJson = await ctxRes.json().catch(() => null);
+        if (ctxJson && typeof ctxJson === 'object') {
+          peerContext = ctxJson as Record<string, unknown>;
+        }
+      }
+    } catch {
+      // Ignore context fetch errors
+    }
+  }
+
+  const historyList = Array.isArray(coachHistory) ? coachHistory : [];
+  const loggedSessions = Array.isArray(adaptive?.sessions) ? adaptive.sessions : [];
+  const memoryCount = historyList.length + loggedSessions.length;
+
+  return {
+    fieldworkState: {
+      ...(adaptive ? { adaptive } : {}),
+      ...(checkIn ? { checkIn } : {}),
+      ...(setup ? { setup } : {}),
+      ...(gearMode ? { gearMode } : {}),
+      ...(Array.isArray(equipmentIds) ? { equipmentIds } : {}),
+      coachHistory: historyList,
+    },
+    peerContext,
+    memoryCount,
+  };
+}
+
 export function resolveEffectiveFieldworkSubFocus(
   config: OrchestrationConfig,
 ): FieldworkSubFocus {
@@ -37,6 +329,7 @@ interface StrengthTemplate {
   preferredSlots: TimeSlot[];
   title: string;
   category: string;
+  fieldworkPlanId: string;
   durationMin: number;
   intensity: SztabSession['intensity'];
   rpe: number;
@@ -48,11 +341,26 @@ interface StrengthTemplate {
   rationale: string;
 }
 
+function mapPlanIdToCategory(planId: string, capLowerEccentric: boolean): string {
+  if (capLowerEccentric) return 'strength_upper';
+  if (planId === 'run') return 'strength_lower';
+  if (planId === 'climb') return 'climbing_antagonist';
+  if (planId === 'hands') return 'mobility';
+  return 'strength_upper';
+}
+
 export async function proposeFieldworkSessions(
   config: OrchestrationConfig,
   peerSessions: SztabSession[],
   busyBlocks: CalendarBusyBlock[] = [],
-): Promise<{ sessions: SztabSession[]; note: string; effectiveSubFocus: FieldworkSubFocus }> {
+  apiKeys?: { deepseek?: string; gemini?: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  sessions: SztabSession[];
+  note: string;
+  effectiveSubFocus: FieldworkSubFocus;
+  harnessUsed: string;
+}> {
   const dir = config.sportDirectives.fieldwork;
   const effectiveSubFocus = resolveEffectiveFieldworkSubFocus(config);
 
@@ -66,124 +374,289 @@ export async function proposeFieldworkSessions(
       sessions: [],
       note: 'Fieldwork excluded by directive — 0 strength sessions scheduled.',
       effectiveSubFocus,
+      harnessUsed: 'none',
     };
   }
 
   const climbingExcluded =
     !config.sportDirectives.cruxlab.included ||
     config.sportDirectives.cruxlab.priorityTier === 'excluded';
+  const runningExcluded =
+    !config.sportDirectives.biegatak.included ||
+    config.sportDirectives.biegatak.priorityTier === 'excluded';
   const runningPrimary =
-    config.sportDirectives.biegatak.included &&
+    !runningExcluded &&
     config.sportDirectives.biegatak.priorityTier === 'primary_peak';
 
-  const keyRunDates = new Set(
-    peerSessions
-      .filter(
-        (s) =>
-          s.sport === 'biegatak' &&
-          (['threshold', 'intervals', 'long_run'].includes(s.category) ||
-            s.intensity === 'high'),
-      )
-      .map((s) => s.date),
-  );
+  const library = await loadFieldworkExerciseLibrary();
+  const { fieldworkState, peerContext, memoryCount } = await loadFieldworkStateAndMemory(fetchImpl);
 
-  // Build rich candidate pool per sub-focus so 1..5+ sessions can be cleanly scheduled
+  const keyRunDates = peerSessions
+    .filter(
+      (s) =>
+        s.sport === 'biegatak' &&
+        (['threshold', 'intervals', 'long_run'].includes(s.category) ||
+          s.intensity === 'high'),
+    )
+    .map((s) => s.date);
+
+  // 1. Try Fieldwork's real Coach Harness + 149-movement library orchestrator
+  const fwOrchestrator = await loadFieldworkOrchestrator();
+  if (fwOrchestrator) {
+    try {
+      const availableDays = config.availability
+        .filter((a) => a.maxHours > 0 && (a.lunch || a.evening || a.anytime))
+        .map((a) => a.date);
+      const excludedSports: string[] = [];
+      if (climbingExcluded) excludedSports.push('cruxlab');
+      if (runningExcluded) excludedSports.push('biegatak');
+
+      const avgMinutes = Math.max(
+        25,
+        Math.min(
+          90,
+          Math.round((dir.maxHoursPerWeek * 60) / Math.max(1, dir.maxSessionsPerWeek)),
+        ),
+      );
+
+      const fwRes = await fwOrchestrator.proposeFieldworkMicrocycle(
+        {
+          weekStart: config.weekStartIso,
+          horizonDays: 7,
+          weeklySessions: dir.maxSessionsPerWeek,
+          sessionMinutes: avgMinutes,
+          availableDays,
+          keyRunDates,
+          excludedSports,
+          sportRoles: {
+            biegatak: config.sportDirectives.biegatak.priorityTier,
+            fieldwork: config.sportDirectives.fieldwork.priorityTier,
+            cruxlab: config.sportDirectives.cruxlab.priorityTier,
+          },
+          fieldworkSubFocus: effectiveSubFocus,
+          athleteProposals: config.directorPrompt,
+          fetchImpl,
+          coachSettings: {
+            apiKey: config.aiProvider === 'deepseek' ? apiKeys?.deepseek || '' : '',
+            model: config.aiModel?.includes('deepseek') ? config.aiModel : 'deepseek-chat',
+          },
+        },
+        fieldworkState,
+        {
+          ...peerContext,
+          plannedPeerSessions: peerSessions.map((s) => ({
+            sport: s.sport,
+            date: s.date,
+            title: s.title,
+            category: s.category,
+            rpe: s.rpe,
+            isKeySession: s.intensity === 'high' || s.category === 'long_run',
+            lowerBodyLoad: s.systemLoad.muscular_eccentric,
+          })),
+        },
+      );
+
+      if (Array.isArray(fwRes?.sessions) && fwRes.sessions.length > 0) {
+        let sessions: SztabSession[] = [];
+        const allScheduled = [...peerSessions];
+
+        for (let idx = 0; idx < fwRes.sessions.length; idx++) {
+          const entry = fwRes.sessions[idx];
+          const preferredIdx = config.availability.findIndex((a) => a.date === entry.date);
+          const rawExercises: string[] = (entry.blocks || []).flatMap((b: any) =>
+            (b.exercises || []).map((ex: any) => {
+              const label = ex.name || ex.id;
+              return ex.dose ? `${label} (${ex.dose})` : label;
+            }),
+          );
+          const validatedLib = filterToFieldworkLibrary(rawExercises, library);
+
+          const placement = findBestPlacement(config, allScheduled, busyBlocks, {
+            preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 4, 2, 5, 0],
+            preferredSlots: ['evening', 'lunch', 'anytime'],
+            desiredDurationMin: Math.max(25, Number(entry.minutes) || avgMinutes),
+            avoidSameSportOnDay: 'fieldwork',
+          });
+          if (!placement) continue;
+
+          const category = mapPlanIdToCategory(
+            String(entry.planId || 'cali'),
+            Boolean(entry.capLowerEccentric),
+          );
+          const lowerLoad = Number(entry.loadEstimate?.lowerBodyLoad ?? (entry.capLowerEccentric ? 16 : 30));
+          const fingerLoad = Number(entry.loadEstimate?.fingerLoad ?? (climbingExcluded ? 0 : 8));
+          const intensity: SztabSession['intensity'] =
+            entry.effortId === 'hard'
+              ? 'high'
+              : entry.effortId === 'moderate'
+                ? 'moderate'
+                : 'low';
+
+          const baseSession: SztabSession = {
+            id: `sz-fw-${placement.date}-${category}-${idx}`,
+            sport: 'fieldwork',
+            date: placement.date,
+            slot: placement.slot,
+            startTime: placement.startTime,
+            durationMin: Number(entry.minutes) || avgMinutes,
+            title: String(entry.title || `Fieldwork · ${effectiveSubFocus}`),
+            subtitle: `Fieldwork Coach Harness · ${effectiveSubFocus.replace(/_/g, ' ')}`,
+            category,
+            fieldworkPlanId: String(entry.planId || 'cali'),
+            harnessUsed: 'fieldwork-coach-harness',
+            intensity,
+            rpe: entry.capLowerEccentric ? 5 : 6,
+            systemLoad: {
+              aerobic_cardio: Math.max(8, Math.round(Number(entry.loadEstimate?.cardioLoad ?? 12))),
+              muscular_eccentric: Math.max(10, Math.round(lowerLoad * 0.6)),
+              tendon_pulley: climbingExcluded ? 0 : Math.max(4, Math.round(fingerLoad * 0.3)),
+              cns_metabolic: entry.capLowerEccentric ? 16 : 24,
+              totalTss: Math.max(24, Math.round((Number(entry.minutes) || 45) * 0.85)),
+            },
+            rationale: String(entry.rationale || entry.focus || 'Fieldwork Coach Harness session.'),
+            priorityTier: dir.priorityTier,
+            deepLink: '../strength/',
+            exercises: validatedLib.exercises,
+            exerciseIds: validatedLib.exerciseIds,
+            syncStatus: 'staged',
+          };
+
+          const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
+          sessions.push(scaled);
+          allScheduled.push(scaled);
+        }
+
+        if (sessions.length > 0) {
+          sessions = rebalanceSportTargetVolume(sessions, 'fieldwork', dir.maxHoursPerWeek);
+          const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
+          const suppressionNote = climbingExcluded
+            ? ' (Beastmaker fingerboard suppressed because climbing is excluded)'
+            : '';
+          return {
+            sessions,
+            effectiveSubFocus,
+            harnessUsed: 'fieldwork-coach-harness',
+            note: `Fieldwork Coach Harness (${library.catalog.length}-exercise library, ${memoryCount} memory items) scheduled ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) under ${effectiveSubFocus}${suppressionNote}.`,
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to library-validated deterministic fallback
+    }
+  }
+
+  // 2. Fallback: 100% library-validated deterministic Fieldwork templates
+  const keyRunSet = new Set(keyRunDates);
   const candidates: StrengthTemplate[] = [];
 
   if (effectiveSubFocus === 'running_support') {
     candidates.push(
       {
-        dayOffset: 1, // Tue evening (after Tue lunch quality run -> safe!)
+        dayOffset: 1,
         preferredSlots: ['evening', 'anytime', 'lunch'],
         title: 'Runner Power & Single-Leg Stability',
         category: 'strength_lower',
+        fieldworkPlanId: 'run',
         durationMin: 50,
         intensity: 'moderate',
         rpe: 6,
         tss: 48,
         ecc: 32,
-        tendon: 10,
+        tendon: 8,
         cns: 24,
-        exercises: ['Trap Bar Deadlift 3x5', 'Bulgarian Split Squat 3x6', 'Soleus Calf Raise 3x12', 'Copenhagen Plank 3x25s'],
-        rationale: 'Stacked on Tuesday evening after lunch quality run so legs get full 48h+ before Thursday/Sunday.',
+        exercises: [
+          'Bulgarian split squat (3x6)',
+          'Single-leg deadlift (3x8)',
+          'Bent-knee calf raise (3x12)',
+          'Copenhagen adductor plank (3x25s)',
+        ],
+        rationale: 'Stacked on Tuesday evening after lunch quality run so legs get 48h+ before Thursday/Sunday.',
       },
       {
-        dayOffset: 4, // Fri
+        dayOffset: 4,
         preferredSlots: ['evening', 'lunch', 'anytime'],
         title: 'Upper Body + Core + Hip Mobility',
         category: 'strength_upper',
+        fieldworkPlanId: 'cali',
         durationMin: 45,
         intensity: 'low',
         rpe: 5,
         tss: 36,
         ecc: 14,
-        tendon: 8,
+        tendon: 6,
         cns: 16,
-        exercises: ['Pull-ups 4x6', 'Overhead Press 3x8', 'Pallof Press 3x12', '90/90 Hip Switches'],
+        exercises: [
+          'Push-up (4x10)',
+          'Seated band row (4x12)',
+          'Tuck hollow hold (3x30s)',
+          'Half-kneeling hip flexor stretch (2x45s)',
+        ],
         rationale: 'Upper-body and trunk stability while preserving leg freshness for weekend long run.',
       },
       {
-        dayOffset: 2, // Wed
+        dayOffset: 2,
         preferredSlots: ['lunch', 'evening', 'anytime'],
         title: 'Achilles, Soleus & Hip Durability',
         category: 'mobility',
+        fieldworkPlanId: 'run',
         durationMin: 45,
         intensity: 'low',
         rpe: 4,
         tss: 30,
         ecc: 16,
-        tendon: 10,
+        tendon: 8,
         cns: 12,
-        exercises: ['Seated Soleus Isometric 4x30s', 'Single-Leg Glute Bridge 3x12', 'Tibialis Raises 3x15', 'Dead Bugs 3x12'],
-        rationale: 'Low-CNS tendon resilience and running economy support.',
+        exercises: [
+          'Bent-knee calf raise (4x12)',
+          'Single-leg bridge (3x12)',
+          'Side-lying hip abduction (3x12)',
+          'Dead bug (3x12)',
+        ],
+        rationale: 'Low-CNS tendon resilience and running economy support from Fieldwork library.',
       },
     );
   } else if (effectiveSubFocus === 'climbing_antagonist' && !climbingExcluded) {
     candidates.push(
       {
-        dayOffset: 2, // Wed
+        dayOffset: 2,
         preferredSlots: ['lunch', 'evening', 'anytime'],
         title: 'Climbing Antagonist & Scapular Health',
         category: 'climbing_antagonist',
+        fieldworkPlanId: 'cali',
         durationMin: 50,
         intensity: 'moderate',
         rpe: 6,
         tss: 44,
         ecc: 18,
-        tendon: 12,
+        tendon: 8,
         cns: 20,
-        exercises: ['Dumbbell Bench Press 4x8', 'External Rotation Face Pulls 3x15', 'Wrist Extensor Curls 3x15', 'Hollow Body Hold'],
+        exercises: [
+          'Pike push-up (4x8)',
+          'Prone W pull (3x12)',
+          'Wrist rocks (3x15)',
+          'Tuck hollow hold (3x30s)',
+        ],
         rationale: 'Pushing & rotator cuff antagonist balance; zero fingerboard overlap.',
       },
       {
-        dayOffset: 5, // Sat
+        dayOffset: 5,
         preferredSlots: ['anytime', 'evening'],
         title: 'Posterior Chain & Core Tension',
         category: 'strength_lower',
+        fieldworkPlanId: 'run',
         durationMin: 50,
         intensity: 'moderate',
         rpe: 6,
         tss: 50,
         ecc: 34,
-        tendon: 10,
+        tendon: 6,
         cns: 24,
-        exercises: ['Romanian Deadlift 3x6', 'Weighted Pistol Progression 3x5', 'Hanging Leg Raises 3x10'],
+        exercises: [
+          'Single-leg deadlift (3x8)',
+          'Reverse lunge (3x8)',
+          'Hanging knee-to-bar raise (3x10)',
+        ],
         rationale: 'General lower-body posterior chain and core tension.',
-      },
-      {
-        dayOffset: 4, // Fri
-        preferredSlots: ['lunch', 'evening', 'anytime'],
-        title: 'Shoulder Stability & Trunk Isometric',
-        category: 'climbing_antagonist',
-        durationMin: 45,
-        intensity: 'low',
-        rpe: 5,
-        tss: 32,
-        ecc: 12,
-        tendon: 8,
-        cns: 14,
-        exercises: ['Ring Push-Ups 3x10', 'Serratus Wall Slides 3x12', 'Side Plank Hip Abduction 3x10'],
-        rationale: 'Additional antagonist & prehab volume.',
       },
     );
   } else {
@@ -191,18 +664,19 @@ export async function proposeFieldworkSessions(
       {
         dayOffset: 2,
         preferredSlots: ['evening', 'lunch', 'anytime'],
-        title: runningPrimary ? 'Upper Push/Pull & Core (Leg-Sparing)' : 'Full-Body Compound Strength',
+        title: runningPrimary ? 'Upper Push/Pull & Core (Leg-Sparing)' : 'Full-Body Calisthenics Strength',
         category: runningPrimary ? 'strength_upper' : 'strength_lower',
+        fieldworkPlanId: 'cali',
         durationMin: 50,
         intensity: 'moderate',
         rpe: 6,
         tss: 52,
-        ecc: runningPrimary ? 18 : 38,
-        tendon: 10,
+        ecc: runningPrimary ? 16 : 34,
+        tendon: climbingExcluded ? 0 : 8,
         cns: 26,
         exercises: runningPrimary
-          ? ['Weighted Pull-Ups 4x5', 'Incline DB Press 4x8', 'Ab Wheel Rollout 3x10', 'Hip Mobility Flow']
-          : ['Back Squat 4x5', 'Weighted Pull-Ups 4x5', 'RDL 3x8', 'Farmer Carry 3x40m'],
+          ? ['Push-up (4x12)', 'Seated band row (4x12)', 'Tuck hollow hold (3x30s)', 'Open book (2x10)']
+          : ['Bodyweight squat (4x12)', 'Push-up (4x12)', 'Single-leg deadlift (3x8)', 'Forearm plank (3x45s)'],
         rationale: runningPrimary
           ? 'Upper-dominant strength to protect key running days from eccentric leg fatigue.'
           : 'Balanced compound strength session; Beastmaker fingerboard suppressed.',
@@ -212,30 +686,16 @@ export async function proposeFieldworkSessions(
         preferredSlots: ['anytime', 'evening'],
         title: 'Mobility, Core & Prehab Circuit',
         category: 'mobility',
+        fieldworkPlanId: 'hands',
         durationMin: 45,
         intensity: 'low',
         rpe: 4,
         tss: 30,
         ecc: 10,
-        tendon: 6,
+        tendon: 4,
         cns: 10,
-        exercises: ['Thoracic Rotations', 'Copenhagen Adductor', 'Tibialis Raises', 'Dead Bugs'],
+        exercises: ['Ankle rocks (3x12)', 'Copenhagen adductor plank (3x20s)', 'Bird dog (3x10)', 'Dead bug (3x12)'],
         rationale: 'Low-CNS prehab and tissue resilience.',
-      },
-      {
-        dayOffset: 0,
-        preferredSlots: ['lunch', 'evening', 'anytime'],
-        title: 'Upper Hypertrophy & Posterior Chain',
-        category: 'strength_upper',
-        durationMin: 45,
-        intensity: 'moderate',
-        rpe: 6,
-        tss: 40,
-        ecc: 16,
-        tendon: 8,
-        cns: 18,
-        exercises: ['DB Row 4x8', 'Overhead Press 4x6', 'Face Pulls 3x15', 'Hanging Knee Raises 3x12'],
-        rationale: 'Balanced upper-body strength work.',
       },
     );
   }
@@ -250,15 +710,16 @@ export async function proposeFieldworkSessions(
         preferredSlots: ['lunch', 'evening', 'anytime'],
         title: `Core, Mobility & Prehab #${i + 1}`,
         category: 'mobility',
+        fieldworkPlanId: 'cali',
         durationMin: 45,
         intensity: 'low',
         rpe: 4,
         tss: 28,
         ecc: 10,
-        tendon: 6,
+        tendon: 4,
         cns: 10,
-        exercises: ['Copenhagen Plank', 'Thoracic Mobility', 'Band Pull-Aparts', 'Dead Bugs'],
-        rationale: 'Low-fatigue strength/prehab session to fulfill weekly session target.',
+        exercises: ['Copenhagen adductor plank (3x20s)', 'Open book (2x10)', 'Prone T raise (3x12)', 'Dead bug (3x12)'],
+        rationale: 'Low-fatigue strength/prehab session from Fieldwork library to fulfill weekly volume.',
       });
     }
   }
@@ -275,11 +736,9 @@ export async function proposeFieldworkSessions(
 
   for (let idx = 0; idx < selectedTemplates.length; idx++) {
     const tpl = selectedTemplates[idx];
-
-    // Avoid placing heavy eccentric lower strength the day immediately before a key run
     const avoidDates = new Set<string>();
     if (tpl.ecc >= 30) {
-      for (const runDate of keyRunDates) {
+      for (const runDate of keyRunSet) {
         avoidDates.add(addDaysIso(runDate, -1));
       }
     }
@@ -294,6 +753,7 @@ export async function proposeFieldworkSessions(
     });
     if (!placement) continue;
 
+    const validatedLib = filterToFieldworkLibrary(tpl.exercises, library);
     const baseSession: SztabSession = {
       id: `sz-fw-${placement.date}-${tpl.category}-${idx}`,
       sport: 'fieldwork',
@@ -304,19 +764,22 @@ export async function proposeFieldworkSessions(
       title: tpl.title,
       subtitle: `Fieldwork · ${effectiveSubFocus.replace(/_/g, ' ')}`,
       category: tpl.category,
+      fieldworkPlanId: tpl.fieldworkPlanId,
+      harnessUsed: 'fieldwork-library-fallback',
       intensity: tpl.intensity,
       rpe: tpl.rpe,
       systemLoad: {
         aerobic_cardio: 12,
         muscular_eccentric: tpl.ecc,
-        tendon_pulley: tpl.tendon,
+        tendon_pulley: climbingExcluded ? 0 : tpl.tendon,
         cns_metabolic: tpl.cns,
         totalTss: tpl.tss,
       },
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
       deepLink: '../strength/',
-      exercises: tpl.exercises,
+      exercises: validatedLib.exercises,
+      exerciseIds: validatedLib.exerciseIds,
       syncStatus: 'staged',
     };
 
@@ -335,6 +798,7 @@ export async function proposeFieldworkSessions(
   return {
     sessions,
     effectiveSubFocus,
-    note: `Fieldwork scheduled ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) under ${effectiveSubFocus}${suppressionNote}.`,
+    harnessUsed: 'fieldwork-library-fallback',
+    note: `Fieldwork scheduled ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) using ${library.catalog.length}-exercise library under ${effectiveSubFocus}${suppressionNote}.`,
   };
 }

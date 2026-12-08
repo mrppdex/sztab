@@ -134,9 +134,33 @@ let extrasState = {
 
 let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
 
-function emit(nextPersisted?: SztabPersistedState, nextExtras?: Partial<typeof extrasState>) {
+let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleCloudSync() {
+  if (!extrasState.cloudStatus.signedIn) return;
+  if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => {
+    cloudSyncTimer = null;
+    if (!extrasState.cloudStatus.signedIn) return;
+    void syncSztabToCloud(persistedState, {}, { pushToApps: false }).then((cloudStatus) => {
+      extrasState = { ...extrasState, cloudStatus };
+      snapshot = buildDerived(persistedState, extrasState);
+      for (const listener of listeners) {
+        listener();
+      }
+    });
+  }, 1200);
+}
+
+function emit(
+  nextPersisted?: SztabPersistedState,
+  nextExtras?: Partial<typeof extrasState>,
+  options?: { skipCloudSync?: boolean; preserveUpdatedAt?: boolean },
+) {
   if (nextPersisted) {
-    persistedState = nextPersisted;
+    persistedState = options?.preserveUpdatedAt
+      ? nextPersisted
+      : { ...nextPersisted, updatedAt: new Date().toISOString() };
     saveLocalSztabState(persistedState);
   }
   if (nextExtras) {
@@ -145,6 +169,9 @@ function emit(nextPersisted?: SztabPersistedState, nextExtras?: Partial<typeof e
   snapshot = buildDerived(persistedState, extrasState);
   for (const listener of listeners) {
     listener();
+  }
+  if (nextPersisted && !options?.skipCloudSync && extrasState.cloudStatus.signedIn) {
+    scheduleCloudSync();
   }
 }
 
@@ -270,6 +297,16 @@ export const sztabActions = {
     });
   },
 
+  setDirectorPrompt(directorPrompt: string) {
+    emit({
+      ...persistedState,
+      config: {
+        ...persistedState.config,
+        directorPrompt,
+      },
+    });
+  },
+
   setLocalApiKey(
     key: 'deepseek' | 'gemini' | 'gcalClientId' | 'intervalsApiKey' | 'intervalsAthleteId',
     value: string,
@@ -317,6 +354,7 @@ export const sztabActions = {
       {
         cloudSecretsLoaded: loadedKeys,
       },
+      { skipCloudSync: true, preserveUpdatedAt: true },
     );
     return loadedKeys;
   },
@@ -402,11 +440,15 @@ export const sztabActions = {
       lastApprovedAt: approvedAt,
     };
     writeCrossAppLocalMirrors(nextPersisted);
-    emit(nextPersisted, {
-      lastMessage: `Approved ${committedSessions.length} sessions and pushed to BiegaTak, Fieldwork & CruxLab.`,
-    });
+    emit(
+      nextPersisted,
+      {
+        lastMessage: `Approved ${committedSessions.length} sessions and pushed to BiegaTak, Fieldwork & CruxLab.`,
+      },
+      { skipCloudSync: true },
+    );
 
-    const cloudStatus = await syncSztabToCloud(nextPersisted);
+    const cloudStatus = await syncSztabToCloud(nextPersisted, {}, { pushToApps: true });
     emit(undefined, { cloudStatus });
   },
 
@@ -571,10 +613,14 @@ export const sztabActions = {
 
   async pullCloudNow() {
     const { state, status } = await pullSztabFromCloud();
-    emit(state, {
-      cloudStatus: status,
-      ...(status.error ? { lastMessage: `Cloud pull error: ${status.error}` } : {}),
-    });
+    emit(
+      state,
+      {
+        cloudStatus: status,
+        ...(status.error ? { lastMessage: `Cloud pull error: ${status.error}` } : {}),
+      },
+      { skipCloudSync: true, preserveUpdatedAt: true },
+    );
   },
 
   setGCalToken(gcalAccessToken: string | null, expiresInSec = 3600) {

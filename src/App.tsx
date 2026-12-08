@@ -339,6 +339,7 @@ export default function App() {
               localApiKeys={store.localApiKeys}
               cloudSignedIn={store.cloudStatus.signedIn}
               cloudSecretsLoaded={store.cloudSecretsLoaded}
+              gcalConnected={Boolean(store.gcalAccessToken)}
               isNegotiating={store.isOrchestrating}
               onUpdateSportDirective={(sport, patch) =>
                 store.updateSportDirective(sport, patch)
@@ -360,6 +361,7 @@ export default function App() {
               }
               onRemoveTargetEvent={(id) => store.removeTargetEvent(id)}
               onUpdateConfig={handleUpdateConfig}
+              onSetDirectorPrompt={(text) => store.setDirectorPrompt(text)}
               onUpdateApiKeys={(patch) => {
                 (Object.keys(patch) as Array<keyof typeof patch>).forEach((k) => {
                   const val = patch[k];
@@ -368,6 +370,17 @@ export default function App() {
               }}
               onRefreshCloudSecrets={() => store.refreshCloudSecrets()}
               onSaveCloudSecrets={() => store.saveSecretsToCloud()}
+              onConnectGCal={async () => {
+                setGcalSyncing(true);
+                try {
+                  await store.connectGoogleCalendar();
+                } catch {
+                  // surfaced via store.lastMessage
+                } finally {
+                  setGcalSyncing(false);
+                }
+              }}
+              onDisconnectGCal={() => store.disconnectGoogleCalendar()}
               onRunRoundTable={handleRunRoundTable}
             />
           </div>
@@ -441,6 +454,8 @@ export default function App() {
               weekDates={weekDates}
               stagedProposal={store.stagedProposal}
               isNegotiating={store.isOrchestrating}
+              directorPrompt={store.config.directorPrompt}
+              onSetDirectorPrompt={(text) => store.setDirectorPrompt(text)}
               onRunRoundTable={() => void store.runRoundTable()}
               onApproveProposal={() => void store.approveStagedProposal()}
               onDiscardProposal={() => store.discardStagedProposal()}
