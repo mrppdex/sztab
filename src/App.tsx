@@ -400,9 +400,13 @@ export default function App() {
               gcalClientIdConfigured={Boolean(store.localApiKeys?.gcalClientId)}
               gcalLastSyncAt={store.gcalLastSyncAt}
               stagedProposal={store.stagedProposal}
+              isNegotiating={store.isOrchestrating}
               onMoveSession={(id, date, slot) => store.moveSession(id, date, slot)}
               onApproveProposal={() => void store.approveStagedProposal()}
               onDiscardProposal={() => store.discardStagedProposal()}
+              onReviseProposal={async (feedback) => {
+                await store.reviseStagedProposal(feedback);
+              }}
               onViewNegotiation={() => setActiveTab('roundtable')}
               onConnectGCal={async () => {
                 setGcalSyncing(true);
@@ -459,6 +463,9 @@ export default function App() {
               onRunRoundTable={() => void store.runRoundTable()}
               onApproveProposal={() => void store.approveStagedProposal()}
               onDiscardProposal={() => store.discardStagedProposal()}
+              onReviseProposal={async (feedback) => {
+                await store.reviseStagedProposal(feedback);
+              }}
               onReviewInCalendar={() => setActiveTab('calendar')}
               onLifeHappened={(ev) => {
                 store.triggerLifeHappened(ev);

@@ -6,6 +6,7 @@ import {
   CalendarPlus,
   Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   GitBranch,
@@ -13,6 +14,7 @@ import {
   Info,
   Link2,
   Link2Off,
+  MessageSquareText,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -31,9 +33,11 @@ import { isWeekendIso } from '../engine/irishHolidays';
 import {
   formatDayLabel,
   formatMinutes,
+  resolveSportDeepLink,
   SPORT_META,
   SYSTEM_KEYS,
   SYSTEM_META,
+  TIER_LABELS,
 } from './sportMeta';
 
 interface UnifiedCalendarProps {
@@ -48,9 +52,11 @@ interface UnifiedCalendarProps {
   gcalClientIdConfigured?: boolean;
   gcalLastSyncAt?: string;
   stagedProposal?: OrchestrationProposal | null;
+  isNegotiating?: boolean;
   onMoveSession: (sessionId: string, newDate: string, newSlot: TimeSlot) => void;
   onApproveProposal?: () => void;
   onDiscardProposal?: () => void;
+  onReviseProposal?: (feedback: string) => void | Promise<void>;
   onViewNegotiation?: () => void;
   onConnectGCal?: () => void;
   onDisconnectGCal?: () => void;
@@ -94,6 +100,57 @@ function getArcStroke(edge: CausalEdge): string {
   return '#38bdf8';
 }
 
+function computeEndTime(startTime: string, durationMin: number): string {
+  const [hh, mm] = startTime.split(':').map((n) => Number(n));
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return '';
+  const total = hh * 60 + mm + Math.max(0, durationMin);
+  const endH = Math.floor(total / 60) % 24;
+  const endM = total % 60;
+  return `${String(endH).padStart(2, '0')}:${String(endM).padStart(2, '0')}`;
+}
+
+function formatCategoryLabel(category: string): string {
+  return category
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function formatStepDuration(durationSec: number): string {
+  const sec = Math.max(0, Math.round(durationSec));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+function parseExerciseDisplay(raw: string): { name: string; dose?: string } {
+  const parenMatch = raw.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
+  if (parenMatch && parenMatch[1].trim()) {
+    return { name: parenMatch[1].trim(), dose: parenMatch[2].trim() };
+  }
+  const suffixMatch = raw.match(/^(.*?)\s+(\d+\s*[x×]\s*\S+(?:\s+.*)?)$/i);
+  if (suffixMatch && suffixMatch[1].trim()) {
+    return { name: suffixMatch[1].trim(), dose: suffixMatch[2].trim() };
+  }
+  return { name: raw.trim() };
+}
+
+const INTENSITY_BADGE: Record<SztabSession['intensity'], string> = {
+  low: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  moderate: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  high: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  max: 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300',
+};
+
+const STEP_TYPE_BADGE: Record<string, string> = {
+  warmup: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  work: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  rest: 'border-slate-500/35 bg-slate-500/12 text-slate-700 dark:text-slate-300',
+  cooldown: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+};
+
 export function UnifiedCalendar({
   weekStartIso,
   sessions,
@@ -106,9 +163,11 @@ export function UnifiedCalendar({
   gcalClientIdConfigured = false,
   gcalLastSyncAt,
   stagedProposal,
+  isNegotiating = false,
   onMoveSession,
   onApproveProposal,
   onDiscardProposal,
+  onReviseProposal,
   onViewNegotiation,
   onConnectGCal,
   onDisconnectGCal,
@@ -124,6 +183,8 @@ export function UnifiedCalendar({
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [inspectedSession, setInspectedSession] = useState<SztabSession | null>(null);
   const [showGcalPanel, setShowGcalPanel] = useState(false);
+  const [revisionText, setRevisionText] = useState('');
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
 
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
@@ -314,6 +375,45 @@ export function UnifiedCalendar({
               )}
             </div>
           </div>
+
+          {onReviseProposal && (
+            <form
+              className="border-t border-sky-500/25 pt-2.5 flex flex-col sm:flex-row gap-2"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const trimmed = revisionText.trim();
+                if (!trimmed || isNegotiating) return;
+                await onReviseProposal(trimmed);
+                setRevisionText('');
+              }}
+            >
+              <label htmlFor="calendar-revision-feedback" className="sr-only">
+                Text feedback to revise the proposed plan
+              </label>
+              <div className="relative flex-1">
+                <MessageSquareText
+                  className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-sky-600 dark:text-sky-400"
+                  aria-hidden="true"
+                />
+                <textarea
+                  id="calendar-revision-feedback"
+                  rows={2}
+                  value={revisionText}
+                  onChange={(e) => setRevisionText(e.target.value)}
+                  placeholder="Text feedback on proposed plan (e.g., 'Move Thursday intervals to Wednesday, keep Friday lighter, put climbing on Saturday')…"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] pl-8 pr-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isNegotiating || !revisionText.trim()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50 cursor-pointer shrink-0 self-end sm:self-stretch"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isNegotiating ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{isNegotiating ? 'Revising…' : 'Revise Plan with Feedback'}</span>
+              </button>
+            </form>
+          )}
         </section>
       )}
 
@@ -476,11 +576,70 @@ export function UnifiedCalendar({
           </div>
 
           {!gcalClientIdConfigured && (
-            <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-              Direct two-way sync requires a Google OAuth Web Client ID in{' '}
-              <strong>Command → Cloud Vault &amp; API Keys</strong> (Authorized JS Origin:{' '}
-              <code>https://www.pawelpiela.com</code>), or use <strong>Download .ics</strong> for instant one-click import.
-            </p>
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-100 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Direct two-way sync requires a Google OAuth Web Client ID in{' '}
+                  <strong>Command → Cloud Vault &amp; API Keys</strong>, or use <strong>Download .ics</strong>.
+                </span>
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <span>Origin:</span>
+                  <code className="rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono-num">
+                    {typeof window !== 'undefined' ? window.location.origin : 'https://www.pawelpiela.com'}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const origin =
+                        typeof window !== 'undefined'
+                          ? window.location.origin
+                          : 'https://www.pawelpiela.com';
+                      void navigator.clipboard?.writeText(origin);
+                      setCopiedOrigin(true);
+                      setTimeout(() => setCopiedOrigin(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-medium text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    <span>{copiedOrigin ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                <a
+                  href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold underline"
+                >
+                  1. Enable Calendar API <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                <a
+                  href="https://console.cloud.google.com/apis/credentials/consent"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold underline"
+                >
+                  2. OAuth Consent Screen <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                <a
+                  href="https://console.cloud.google.com/apis/credentials"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold underline"
+                >
+                  3. Create OAuth Client ID <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                <a
+                  href="https://developers.google.com/calendar/api/quickstart/js"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold underline"
+                >
+                  4. Google Quickstart Guide <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              </div>
+            </div>
           )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
@@ -876,14 +1035,16 @@ export function UnifiedCalendar({
                         </div>
                         <div className="space-y-1">
                           {daySessions.map((s) => (
-                            <div
+                            <button
                               key={`${date}-${s.id}`}
-                              className="rounded px-1.5 py-0.5 text-[10px] font-medium truncate border-l-2 bg-[var(--bg-surface)]"
+                              type="button"
+                              onClick={() => setInspectedSession(s)}
+                              className="w-full text-left rounded px-1.5 py-0.5 text-[10px] font-medium truncate border-l-2 bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
                               style={{ borderLeftColor: SPORT_META[s.sport].accentVar }}
-                              title={s.title}
+                              title={`${s.title} (${formatMinutes(s.durationMin)})`}
                             >
                               {s.title}
-                            </div>
+                            </button>
                           ))}
                         </div>
                       </div>
@@ -901,162 +1062,438 @@ export function UnifiedCalendar({
         ref={dialogRef}
         aria-labelledby="session-dialog-title"
         onClose={() => setInspectedSession(null)}
+        onClick={(e) => {
+          if (e.target === dialogRef.current) {
+            setInspectedSession(null);
+          }
+        }}
       >
-        {inspectedSession && (
-          <div className="p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded border px-2 py-0.5 text-[11px] font-bold ${
-                      SPORT_META[inspectedSession.sport].badgeClass
-                    }`}
-                  >
-                    {SPORT_META[inspectedSession.sport].name}
-                  </span>
-                  <span className="font-mono-num text-xs text-[var(--text-muted)]">
-                    {inspectedSession.date} · {inspectedSession.startTime} ({formatMinutes(inspectedSession.durationMin)})
-                  </span>
-                </div>
-                <h1
-                  id="session-dialog-title"
-                  className="mt-1.5 text-lg font-bold text-[var(--text-primary)]"
-                >
-                  {inspectedSession.title}
-                </h1>
-              </div>
+        {inspectedSession && (() => {
+          const sportMeta = SPORT_META[inspectedSession.sport];
+          const dayInfo = formatDayLabel(inspectedSession.date);
+          const endTime = computeEndTime(inspectedSession.startTime, inspectedSession.durationMin);
+          const connectedEdges = edges.filter(
+            (e) =>
+              e.sourceSessionId === inspectedSession.id ||
+              e.targetSessionId === inspectedSession.id,
+          );
+          const sessionConflicts = gcalDiff.conflicts.filter(
+            (c) => c.session.id === inspectedSession.id,
+          );
+          const totalStepSec = (inspectedSession.intervalsSteps ?? []).reduce(
+            (sum, st) => sum + st.durationSec,
+            0,
+          );
+          const maxSystemVal = Math.max(
+            1,
+            ...SYSTEM_KEYS.map((k) => inspectedSession.systemLoad[k]),
+          );
+          const appHref = resolveSportDeepLink(
+            inspectedSession.sport,
+            inspectedSession.deepLink,
+          );
 
-              <button
-                type="button"
-                onClick={() => setInspectedSession(null)}
-                aria-label="Close session inspector"
-                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          return (
+            <div className="flex max-h-[90dvh] flex-col">
+              {/* Sticky Header */}
+              <div
+                className="border-b border-[var(--border-subtle)] px-5 py-4 flex items-start justify-between gap-3 shrink-0"
+                style={{ borderTopWidth: '4px', borderTopColor: sportMeta.accentVar }}
               >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-              <Info className="inline h-3.5 w-3.5 mr-1 text-sky-500" aria-hidden="true" />
-              {inspectedSession.rationale}
-            </p>
-
-            {/* 4-System Load Breakdown */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {SYSTEM_KEYS.map((sys) => (
-                <div
-                  key={sys}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2"
-                >
-                  <div className="text-[10px] text-[var(--text-muted)]">
-                    {SYSTEM_META[sys].short}
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded border px-2 py-0.5 text-[11px] font-bold ${sportMeta.badgeClass}`}
+                    >
+                      {sportMeta.name}
+                    </span>
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)]">
+                      {TIER_LABELS[inspectedSession.priorityTier].label}
+                    </span>
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 font-mono-num text-[10px] font-semibold uppercase text-[var(--text-muted)]">
+                      {inspectedSession.slot}
+                    </span>
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                      {formatCategoryLabel(inspectedSession.category)}
+                    </span>
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
+                        inspectedSession.syncStatus === 'synced'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : inspectedSession.syncStatus === 'staged'
+                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : 'bg-[var(--bg-surface-muted)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {inspectedSession.syncStatus}
+                    </span>
                   </div>
-                  <div className="font-mono-num text-sm font-bold text-[var(--text-primary)]">
-                    {inspectedSession.systemLoad[sys]}
+
+                  <h1
+                    id="session-dialog-title"
+                    className="text-lg font-bold leading-snug text-[var(--text-primary)]"
+                  >
+                    {inspectedSession.title}
+                  </h1>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                    <span className="font-mono-num font-medium text-[var(--text-secondary)]">
+                      {dayInfo.weekday}, {dayInfo.shortDate} ({inspectedSession.date})
+                    </span>
+                    <span>·</span>
+                    <span className="font-mono-num">
+                      {inspectedSession.startTime}
+                      {endTime ? `–${endTime}` : ''} ({formatMinutes(inspectedSession.durationMin)})
+                    </span>
+                    {(inspectedSession.subtitle || inspectedSession.harnessUsed) && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          {inspectedSession.subtitle || inspectedSession.harnessUsed}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
-              ))}
-            </div>
 
-            {/* Exercises or Intervals Steps */}
-            {inspectedSession.exercises && inspectedSession.exercises.length > 0 && (
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5">
-                  Exercises
-                </h2>
-                <ul className="list-disc pl-5 text-xs text-[var(--text-primary)] space-y-0.5">
-                  {inspectedSession.exercises.map((ex, i) => (
-                    <li key={i}>{ex}</li>
-                  ))}
-                </ul>
+                <button
+                  type="button"
+                  onClick={() => setInspectedSession(null)}
+                  aria-label="Close session inspector"
+                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] cursor-pointer shrink-0"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
               </div>
-            )}
 
-            {inspectedSession.intervalsSteps && inspectedSession.intervalsSteps.length > 0 && (
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)] mb-1.5">
-                  Intervals.icu Workout Steps
-                </h2>
-                <div className="space-y-1">
-                  {inspectedSession.intervalsSteps.map((step, i) => (
-                    <div
-                      key={i}
-                      className="flex items-center justify-between rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="font-medium text-[var(--text-primary)]">
-                        <span className="uppercase font-mono-num text-[10px] text-[var(--text-muted)] mr-2">
-                          {step.type}
-                        </span>
-                        {step.description}
-                      </span>
-                      <span className="font-mono-num text-[var(--text-secondary)]">
-                        {Math.round(step.durationSec / 60)}m {step.targetPace ?? step.targetHrZone ?? ''}
+              {/* Scrollable Body */}
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+                {/* KPI & Effort Summary */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                      Duration
+                    </div>
+                    <div className="mt-0.5 font-mono-num text-base font-bold text-[var(--text-primary)]">
+                      {formatMinutes(inspectedSession.durationMin)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                      Total Load
+                    </div>
+                    <div className="mt-0.5 font-mono-num text-base font-bold text-[var(--text-primary)]">
+                      {inspectedSession.systemLoad.totalTss} TSS
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                      Intensity
+                    </div>
+                    <div className="mt-1">
+                      <span
+                        className={`inline-block rounded border px-2 py-0.5 text-[11px] font-bold uppercase ${
+                          INTENSITY_BADGE[inspectedSession.intensity]
+                        }`}
+                      >
+                        {inspectedSession.intensity}
                       </span>
                     </div>
-                  ))}
+                  </div>
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5">
+                    <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                      <span>Target RPE</span>
+                      <span className="font-mono-num font-bold text-[var(--text-primary)]">
+                        {inspectedSession.rpe}/10
+                      </span>
+                    </div>
+                    <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-surface-muted)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.min(100, Math.max(10, inspectedSession.rpe * 10))}%`,
+                          backgroundColor: sportMeta.accentVar,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Coaching Rationale */}
+                <div className="rounded-xl border border-sky-500/25 bg-sky-500/6 p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
+                      <Info className="h-3.5 w-3.5" aria-hidden="true" />
+                      Coach Rationale
+                    </span>
+                    {inspectedSession.fieldworkPlanId && (
+                      <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                        Template: {inspectedSession.fieldworkPlanId}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--text-primary)]">
+                    {inspectedSession.rationale}
+                  </p>
+                </div>
+
+                {/* 4-System Physiological Load Breakdown */}
+                <div className="space-y-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    4-System Physiological Load
+                  </h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {SYSTEM_KEYS.map((sys) => {
+                      const val = inspectedSession.systemLoad[sys];
+                      const pct = Math.round((val / maxSystemVal) * 100);
+                      return (
+                        <div
+                          key={sys}
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-[var(--text-primary)]">
+                              {SYSTEM_META[sys].label}
+                            </span>
+                            <span className="font-mono-num font-bold text-[var(--text-primary)]">
+                              {val}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface-muted)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full"
+                              style={{
+                                width: `${Math.max(4, pct)}%`,
+                                backgroundColor: SYSTEM_META[sys].color,
+                              }}
+                            />
+                          </div>
+                          <p className="text-[10px] text-[var(--text-muted)]">
+                            {SYSTEM_META[sys].desc}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* BiegaTak Structured Workout Steps */}
+                {inspectedSession.intervalsSteps && inspectedSession.intervalsSteps.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                        Structured Workout Steps (Intervals.icu)
+                      </h2>
+                      <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                        {inspectedSession.intervalsSteps.length} steps ·{' '}
+                        {formatStepDuration(totalStepSec)}
+                      </span>
+                    </div>
+                    <ol className="space-y-1.5">
+                      {inspectedSession.intervalsSteps.map((step, i) => (
+                        <li
+                          key={i}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono-num text-[10px] text-[var(--text-muted)] w-4">
+                              {i + 1}.
+                            </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 font-mono-num text-[10px] font-bold uppercase ${
+                                STEP_TYPE_BADGE[step.type] ??
+                                'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              {step.type}
+                            </span>
+                            <span className="font-medium text-[var(--text-primary)]">
+                              {step.description}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 font-mono-num text-[11px]">
+                            <span className="rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-primary)]">
+                              {formatStepDuration(step.durationSec)}
+                            </span>
+                            {step.targetPace && (
+                              <span className="rounded bg-amber-500/12 border border-amber-500/30 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                                {step.targetPace}
+                              </span>
+                            )}
+                            {step.targetHrZone && (
+                              <span className="rounded bg-sky-500/12 border border-sky-500/30 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
+                                {step.targetHrZone}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+
+                {/* Fieldwork / CruxLab Structured Exercises & Protocol */}
+                {inspectedSession.exercises && inspectedSession.exercises.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                        {inspectedSession.sport === 'cruxlab'
+                          ? 'Climbing Session Protocol'
+                          : 'Prescribed Exercises'}
+                      </h2>
+                      {inspectedSession.exerciseIds && inspectedSession.exerciseIds.length > 0 && (
+                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          Fieldwork Library Verified ({inspectedSession.exerciseIds.length} IDs)
+                        </span>
+                      )}
+                    </div>
+                    <ol className="space-y-1.5">
+                      {inspectedSession.exercises.map((ex, i) => {
+                        const parsed = parseExerciseDisplay(ex);
+                        return (
+                          <li
+                            key={i}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono-num text-[10px] text-[var(--text-muted)] w-4">
+                                {i + 1}.
+                              </span>
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {parsed.name}
+                              </span>
+                            </div>
+                            {parsed.dose && (
+                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+                                {parsed.dose}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
+                )}
+
+                {/* Connected Causal Relationships & GCal Conflicts */}
+                {(connectedEdges.length > 0 || sessionConflicts.length > 0) && (
+                  <div className="space-y-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                      Cross-Session Relationships &amp; Calendar Checks
+                    </h2>
+                    <div className="space-y-1.5">
+                      {sessionConflicts.map(({ busyBlock }) => (
+                        <div
+                          key={busyBlock.id}
+                          className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200"
+                        >
+                          <div className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                            Google Calendar Conflict: {busyBlock.summary} ({busyBlock.startTime}–
+                            {busyBlock.endTime})
+                          </div>
+                        </div>
+                      ))}
+                      {connectedEdges.map((edge) => {
+                        const otherId =
+                          edge.sourceSessionId === inspectedSession.id
+                            ? edge.targetSessionId
+                            : edge.sourceSessionId;
+                        const other = sessions.find((s) => s.id === otherId);
+                        return (
+                          <div
+                            key={edge.id}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 text-xs space-y-1 border-l-4"
+                            style={{ borderLeftColor: getArcStroke(edge) }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[var(--text-primary)]">
+                              <span>
+                                {edge.kind.toUpperCase()} · {edge.title}
+                              </span>
+                              <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                                {edge.hoursApart}h apart
+                                {other ? ` · ${other.title} (${other.date})` : ''}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--text-secondary)]">
+                              {edge.explanation}
+                            </p>
+                            {edge.recommendation && (
+                              <p className="text-[11px] font-medium text-[var(--text-primary)]">
+                                Recommendation: {edge.recommendation}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Keyboard-accessible Reschedule */}
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                    Quick Move:
+                  </span>
+                  <select
+                    aria-label="Move session to day"
+                    value={inspectedSession.date}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      onMoveSession(inspectedSession.id, nextDate, inspectedSession.slot);
+                      setInspectedSession({ ...inspectedSession, date: nextDate });
+                    }}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                  >
+                    {weekDates.map((d) => (
+                      <option key={d} value={d}>
+                        {formatDayLabel(d).weekday} ({d})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Move session to time slot"
+                    value={inspectedSession.slot}
+                    onChange={(e) => {
+                      const nextSlot = e.target.value as TimeSlot;
+                      onMoveSession(inspectedSession.id, inspectedSession.date, nextSlot);
+                      setInspectedSession({ ...inspectedSession, slot: nextSlot });
+                    }}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                  >
+                    {SLOTS.map((sl) => (
+                      <option key={sl.id} value={sl.id}>
+                        {sl.label} ({sl.window})
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
-            )}
 
-            {/* Keyboard-accessible Reschedule */}
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                Quick Move:
-              </span>
-              <select
-                aria-label="Move session to day"
-                value={inspectedSession.date}
-                onChange={(e) => {
-                  const nextDate = e.target.value;
-                  onMoveSession(inspectedSession.id, nextDate, inspectedSession.slot);
-                  setInspectedSession({ ...inspectedSession, date: nextDate });
-                }}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-              >
-                {weekDates.map((d) => (
-                  <option key={d} value={d}>
-                    {formatDayLabel(d).weekday} ({d})
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Move session to time slot"
-                value={inspectedSession.slot}
-                onChange={(e) => {
-                  const nextSlot = e.target.value as TimeSlot;
-                  onMoveSession(inspectedSession.id, inspectedSession.date, nextSlot);
-                  setInspectedSession({ ...inspectedSession, slot: nextSlot });
-                }}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-              >
-                {SLOTS.map((sl) => (
-                  <option key={sl.id} value={sl.id}>
-                    {sl.label} ({sl.window})
-                  </option>
-                ))}
-              </select>
+              {/* Sticky Footer */}
+              <div className="flex items-center justify-between px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
+                <a
+                  href={appHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                >
+                  <span>Open in {sportMeta.name}</span>
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+
+                <button
+                  type="button"
+                  onClick={() => setInspectedSession(null)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-sky-400 px-3.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Done
+                </button>
+              </div>
             </div>
-
-            <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
-              <a
-                href={inspectedSession.deepLink || SPORT_META[inspectedSession.sport].defaultDeepLink}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
-              >
-                <span>Open in {SPORT_META[inspectedSession.sport].name}</span>
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              </a>
-
-              <button
-                type="button"
-                onClick={() => setInspectedSession(null)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-sky-400 px-3.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Done
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </dialog>
     </div>
   );

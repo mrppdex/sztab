@@ -24,6 +24,7 @@ import {
   syncPlanToGoogleCalendar,
 } from '../googleCalendar.ts';
 import { sztabActions, useSztabStore } from '../../store/useSztabStore.ts';
+import { resolveSportDeepLink } from '../../components/sportMeta.ts';
 
 describe('Google Calendar REST v3 integration', () => {
   it('reads primary busy slots and ensures SZTAB calendar', async () => {
@@ -434,5 +435,106 @@ describe('Cloud Sync API protocol', () => {
     expect(putUrls).toContain('/api/sync/state/biegatak');
     expect(putUrls).toContain('/api/sync/state/fieldwork');
     expect(putUrls).toContain('/api/sync/state/cruxlab');
+  });
+
+  it('normalizes legacy and /sztab/ deepLinks to canonical root-relative app URLs', () => {
+    expect(resolveSportDeepLink('biegatak', '../biegatak/dist/index.html')).toBe(
+      '/biegatak/dist/index.html',
+    );
+    expect(resolveSportDeepLink('biegatak', '/sztab/biegatak/dist/index.html')).toBe(
+      '/biegatak/dist/index.html',
+    );
+    expect(resolveSportDeepLink('fieldwork', '../strength/')).toBe('/strength/index.html');
+    expect(resolveSportDeepLink('cruxlab', '/climbing/')).toBe('/cruxlab/dist/index.html');
+
+    const legacy = createDemoSnapshotState('2026-12-07');
+    legacy.sessions[0].deepLink = '/sztab/cruxlab/dist/index.html';
+    legacy.sessions[1].deepLink = '../biegatak/dist/index.html';
+    legacy.sessions[2].deepLink = '../strength/';
+    const normalized = normalizeSztabState(legacy);
+    expect(normalized.sessions[0].deepLink).toBe('/cruxlab/dist/index.html');
+    expect(normalized.sessions[1].deepLink).toBe('/biegatak/dist/index.html');
+    expect(normalized.sessions[2].deepLink).toBe('/strength/index.html');
+  });
+
+  it('restores daily availability maxHours (including 0 and decimals) from cloud even with envelope timestamp', async () => {
+    const remoteState = createDemoSnapshotState('2026-12-07');
+    delete remoteState.updatedAt;
+    delete remoteState.lastApprovedAt;
+    remoteState.config.availability[0].maxHours = 0;
+    remoteState.config.availability[2].maxHours = 1.5;
+    remoteState.config.availability[5].maxHours = 4.5;
+
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        revision: 12,
+        serverUpdatedAt: '2026-12-08T12:30:00.000Z',
+        state: remoteState,
+      }),
+    });
+
+    const localCurrent = createDemoSnapshotState('2026-12-07');
+    localCurrent.updatedAt = '2026-12-08T10:00:00.000Z';
+
+    const res = await pullSztabFromCloud(
+      {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+      },
+      localCurrent,
+    );
+    expect(res.state.config.availability[0].maxHours).toBe(0);
+    expect(res.state.config.availability[2].maxHours).toBe(1.5);
+    expect(res.state.config.availability[5].maxHours).toBe(4.5);
+    expect(res.needsPush).toBe(false);
+  });
+
+  it('invokes onMergedState with newer remote daily maxHours on HTTP 409 conflict', async () => {
+    const localState = createDemoSnapshotState('2026-12-07');
+    localState.updatedAt = '2026-12-08T09:00:00.000Z';
+
+    const remoteState = createDemoSnapshotState('2026-12-07');
+    remoteState.updatedAt = '2026-12-08T12:45:00.000Z';
+    remoteState.config.availability[1].maxHours = 3.5;
+
+    let mergedCallbackState: any = null;
+    let putCount = 0;
+    const mockFetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        putCount++;
+        if (putCount === 1) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              serverRevision: 9,
+              serverUpdatedAt: '2026-12-08T12:45:00.000Z',
+              serverState: remoteState,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, revision: 10 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    });
+
+    await syncSztabToCloud(
+      localState,
+      {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+      },
+      {
+        pushToApps: false,
+        onMergedState: (m) => {
+          mergedCallbackState = m;
+        },
+      },
+    );
+    expect(putCount).toBe(2);
+    expect(mergedCallbackState).not.toBeNull();
+    expect(mergedCallbackState.config.availability[1].maxHours).toBe(3.5);
   });
 });

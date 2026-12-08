@@ -135,21 +135,58 @@ let extrasState = {
 let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
 
 let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudSyncInFlight: Promise<void> | null = null;
+let unloadHooksRegistered = false;
+
+function applyMergedCloudState(merged: SztabPersistedState) {
+  persistedState = merged;
+  saveLocalSztabState(persistedState);
+  snapshot = buildDerived(persistedState, extrasState);
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function flushPendingCloudSync() {
+  if (!cloudSyncTimer) return;
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = null;
+  if (!extrasState.cloudStatus.signedIn) return;
+  void syncSztabToCloud(persistedState, {}, { pushToApps: false, keepalive: true });
+}
+
+function ensureUnloadFlushHooks() {
+  if (unloadHooksRegistered || typeof window === 'undefined') return;
+  unloadHooksRegistered = true;
+  window.addEventListener('pagehide', flushPendingCloudSync);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingCloudSync();
+      }
+    });
+  }
+}
 
 function scheduleCloudSync() {
   if (!extrasState.cloudStatus.signedIn) return;
+  ensureUnloadFlushHooks();
   if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
   cloudSyncTimer = setTimeout(() => {
     cloudSyncTimer = null;
     if (!extrasState.cloudStatus.signedIn) return;
-    void syncSztabToCloud(persistedState, {}, { pushToApps: false }).then((cloudStatus) => {
+    void syncSztabToCloud(
+      persistedState,
+      {},
+      { pushToApps: false, onMergedState: applyMergedCloudState },
+    ).then((cloudStatus) => {
       extrasState = { ...extrasState, cloudStatus };
       snapshot = buildDerived(persistedState, extrasState);
       for (const listener of listeners) {
         listener();
       }
     });
-  }, 1200);
+  }, 500);
 }
 
 function emit(
@@ -424,6 +461,58 @@ export const sztabActions = {
     }
   },
 
+  async reviseStagedProposal(feedback: string): Promise<OrchestrationProposal> {
+    const trimmed = feedback.trim();
+    const nextConfig: OrchestrationConfig = {
+      ...persistedState.config,
+      directorPrompt: trimmed || persistedState.config.directorPrompt,
+    };
+    const previousProposedSessions = persistedState.stagedProposal?.proposedSessions;
+
+    emit(
+      { ...persistedState, config: nextConfig },
+      {
+        isOrchestrating: true,
+        lastMessage: `Revising proposed plan with your feedback: "${trimmed}"…`,
+      },
+    );
+
+    if (
+      extrasState.cloudStatus.signedIn &&
+      (!persistedState.localApiKeys?.deepseek && !persistedState.localApiKeys?.gemini)
+    ) {
+      await sztabActions.refreshCloudSecrets();
+    }
+
+    try {
+      const proposal = await runDirectorRoundTable(
+        persistedState.config,
+        persistedState.sessions,
+        persistedState.busyBlocks,
+        persistedState.localApiKeys,
+        fetch,
+        {
+          previousProposedSessions,
+          revisionFeedback: trimmed,
+        },
+      );
+      const statusPrefix = proposal.aiUsed
+        ? `[AI Revised: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
+        : proposal.aiFallbackReason
+          ? `[Fallback: ${proposal.aiFallbackReason}] `
+          : '';
+      emit(
+        { ...persistedState, stagedProposal: proposal },
+        { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
+      );
+      return proposal;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Plan revision failed';
+      emit(undefined, { isOrchestrating: false, lastMessage: msg });
+      throw err;
+    }
+  },
+
   async approveStagedProposal(): Promise<void> {
     const proposal = persistedState.stagedProposal;
     if (!proposal) return;
@@ -555,6 +644,20 @@ export const sztabActions = {
   },
 
   async initCloudSync() {
+    ensureUnloadFlushHooks();
+    const hydrateSignedInUser = () => {
+      if (cloudSyncInFlight) return cloudSyncInFlight;
+      cloudSyncInFlight = (async () => {
+        try {
+          await sztabActions.pullCloudNow();
+          await sztabActions.refreshCloudSecrets();
+        } finally {
+          cloudSyncInFlight = null;
+        }
+      })();
+      return cloudSyncInFlight;
+    };
+
     const user = await initCloudIdentity((nextUser) => {
       if (!nextUser) {
         emit(undefined, {
@@ -562,15 +665,11 @@ export const sztabActions = {
           cloudSecretsLoaded: [],
         });
       } else {
-        void (async () => {
-          await sztabActions.pullCloudNow();
-          await sztabActions.refreshCloudSecrets();
-        })();
+        void hydrateSignedInUser();
       }
     });
     if (user) {
-      await sztabActions.pullCloudNow();
-      await sztabActions.refreshCloudSecrets();
+      await hydrateSignedInUser();
     }
   },
 
@@ -600,7 +699,21 @@ export const sztabActions = {
   },
 
   async syncCloudNow() {
-    const cloudStatus = await syncSztabToCloud(persistedState);
+    if (cloudSyncTimer) {
+      clearTimeout(cloudSyncTimer);
+      cloudSyncTimer = null;
+    }
+    const pulled = await pullSztabFromCloud({}, persistedState);
+    emit(
+      pulled.state,
+      { cloudStatus: pulled.status },
+      { skipCloudSync: true, preserveUpdatedAt: true },
+    );
+    const cloudStatus = await syncSztabToCloud(
+      persistedState,
+      {},
+      { pushToApps: true, onMergedState: applyMergedCloudState },
+    );
     emit(undefined, {
       cloudStatus,
       lastMessage: cloudStatus.error
@@ -612,7 +725,7 @@ export const sztabActions = {
   },
 
   async pullCloudNow() {
-    const { state, status } = await pullSztabFromCloud();
+    const { state, status, needsPush } = await pullSztabFromCloud({}, persistedState);
     emit(
       state,
       {
@@ -621,6 +734,9 @@ export const sztabActions = {
       },
       { skipCloudSync: true, preserveUpdatedAt: true },
     );
+    if (needsPush && status.signedIn) {
+      scheduleCloudSync();
+    }
   },
 
   setGCalToken(gcalAccessToken: string | null, expiresInSec = 3600) {

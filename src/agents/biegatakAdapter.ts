@@ -437,7 +437,7 @@ Return ONLY JSON:
         },
         rationale: String(raw.rationale || 'BiegaTak Coach Agent session.').trim(),
         priorityTier: dir.priorityTier,
-        deepLink: '../biegatak/dist/index.html',
+        deepLink: '/biegatak/dist/index.html',
         intervalsSteps: steps,
         syncStatus: 'staged',
       };
@@ -859,7 +859,7 @@ export async function proposeBiegatakSessions(
       },
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
-      deepLink: '../biegatak/dist/index.html',
+      deepLink: '/biegatak/dist/index.html',
       intervalsSteps: steps,
       syncStatus: 'staged',
     };

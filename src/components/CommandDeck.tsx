@@ -2,11 +2,13 @@ import { useState } from 'react';
 import {
   Bot,
   Calendar,
+  Check,
   ChevronDown,
   ChevronUp,
   Cloud,
   CloudDownload,
   CloudUpload,
+  Copy,
   Dumbbell,
   ExternalLink,
   Footprints,
@@ -118,6 +120,7 @@ export function CommandDeck({
 }: CommandDeckProps) {
   const [showKeys, setShowKeys] = useState(false);
   const [vaultBusy, setVaultBusy] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [newEventName, setNewEventName] = useState('');
   const [newEventSport, setNewEventSport] = useState<SportId>('biegatak');
   const [newEventDate, setNewEventDate] = useState(config.weekStartIso);
@@ -747,6 +750,9 @@ export function CommandDeck({
                 onClick={() => {
                   if (!localApiKeys?.gcalClientId?.trim()) {
                     setShowKeys(true);
+                    setTimeout(() => {
+                      document.getElementById('key-gcalClientId')?.focus();
+                    }, 50);
                   } else if (onConnectGCal) {
                     onConnectGCal();
                   }
@@ -789,6 +795,111 @@ export function CommandDeck({
             </span>
           )}
         </p>
+
+        {!gcalConnected && !localApiKeys?.gcalClientId?.trim() && (
+          <div className="mt-3 rounded-xl border border-blue-500/35 bg-blue-500/6 p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                <Calendar className="h-3.5 w-3.5 text-blue-500" aria-hidden="true" />
+                <span>How to Connect Google Calendar (4-Step OAuth Setup)</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-muted)]">Authorized JS Origin:</span>
+                <code className="rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono-num text-[var(--text-primary)]">
+                  {typeof window !== 'undefined' ? window.location.origin : 'https://www.pawelpiela.com'}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const origin =
+                      typeof window !== 'undefined'
+                        ? window.location.origin
+                        : 'https://www.pawelpiela.com';
+                    void navigator.clipboard?.writeText(origin);
+                    setCopiedOrigin(true);
+                    setTimeout(() => setCopiedOrigin(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {copiedOrigin ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <ol className="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <li className="flex items-start gap-1.5">
+                <span className="font-mono-num font-bold text-blue-600 dark:text-blue-400">1.</span>
+                <span>
+                  Enable Google Calendar API:{' '}
+                  <a
+                    href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-700 dark:text-blue-300 underline break-all"
+                  >
+                    console.cloud.google.com/apis/library/calendar-json.googleapis.com
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                </span>
+              </li>
+              <li className="flex items-start gap-1.5">
+                <span className="font-mono-num font-bold text-blue-600 dark:text-blue-400">2.</span>
+                <span>
+                  Configure OAuth Consent Screen (add your email as Test User):{' '}
+                  <a
+                    href="https://console.cloud.google.com/apis/credentials/consent"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-700 dark:text-blue-300 underline break-all"
+                  >
+                    console.cloud.google.com/apis/credentials/consent
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                </span>
+              </li>
+              <li className="flex items-start gap-1.5">
+                <span className="font-mono-num font-bold text-blue-600 dark:text-blue-400">3.</span>
+                <span>
+                  Create OAuth 2.0 Web Client ID &amp; paste it in Cloud Vault:{' '}
+                  <a
+                    href="https://console.cloud.google.com/apis/credentials"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-700 dark:text-blue-300 underline break-all"
+                  >
+                    console.cloud.google.com/apis/credentials
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                </span>
+              </li>
+              <li className="flex items-start gap-1.5">
+                <span className="font-mono-num font-bold text-blue-600 dark:text-blue-400">4.</span>
+                <span>
+                  Official Google Calendar JS Quickstart guide:{' '}
+                  <a
+                    href="https://developers.google.com/calendar/api/quickstart/js"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-700 dark:text-blue-300 underline break-all"
+                  >
+                    developers.google.com/calendar/api/quickstart/js
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </a>
+                </span>
+              </li>
+            </ol>
+          </div>
+        )}
 
         {showKeys && (
           <div className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-4">

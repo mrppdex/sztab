@@ -114,7 +114,9 @@ dialog:modal {
   border-radius: 1rem;
   box-shadow: var(--shadow-elevated);
   padding: 0;
-  max-width: min(94vw, 44rem);
+  max-width: min(94vw, 46rem);
+  max-height: 90dvh;
+  overflow: hidden;
   width: 100%;
   margin: auto;
 }

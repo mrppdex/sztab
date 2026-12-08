@@ -37,7 +37,7 @@ export const SPORT_META: Record<SportId, SportTheme> = {
     ringClass: 'ring-amber-500/40',
     hexLight: '#d97706',
     hexDark: '#f59e0b',
-    defaultDeepLink: '/biegatak/',
+    defaultDeepLink: '/biegatak/dist/index.html',
   },
   fieldwork: {
     id: 'fieldwork',
@@ -53,7 +53,7 @@ export const SPORT_META: Record<SportId, SportTheme> = {
     ringClass: 'ring-emerald-500/40',
     hexLight: '#059669',
     hexDark: '#10b981',
-    defaultDeepLink: '/strength/',
+    defaultDeepLink: '/strength/index.html',
   },
   cruxlab: {
     id: 'cruxlab',
@@ -69,9 +69,24 @@ export const SPORT_META: Record<SportId, SportTheme> = {
     ringClass: 'ring-violet-500/40',
     hexLight: '#7c3aed',
     hexDark: '#a78bfa',
-    defaultDeepLink: '/climbing/',
+    defaultDeepLink: '/cruxlab/dist/index.html',
   },
 };
+
+export function resolveSportDeepLink(sport: SportId, rawDeepLink?: string): string {
+  const fallback = SPORT_META[sport].defaultDeepLink;
+  const trimmed = typeof rawDeepLink === 'string' ? rawDeepLink.trim() : '';
+  if (!trimmed) return fallback;
+  if (
+    trimmed.startsWith('../') ||
+    trimmed.includes('/sztab/') ||
+    trimmed.startsWith('/climbing') ||
+    (!trimmed.startsWith('/') && !trimmed.startsWith('http://') && !trimmed.startsWith('https://'))
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
 
 export const SPORT_IDS: SportId[] = ['biegatak', 'fieldwork', 'cruxlab'];
 

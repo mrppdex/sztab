@@ -7,6 +7,7 @@ import {
 } from '@netlify/identity';
 import { getIrishBankHoliday, isWeekendIso } from '../engine/irishHolidays.ts';
 import { addDaysIso } from '../engine/loadForecast.ts';
+import { resolveSportDeepLink } from '../components/sportMeta.ts';
 import type {
   CloudSyncStatus,
   DailyLoadPoint,
@@ -156,7 +157,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Monday evening movement maintenance spaced cleanly before Tuesday threshold.',
       priorityTier: 'maintenance',
-      deepLink: '../cruxlab/dist/index.html',
+      deepLink: '/cruxlab/dist/index.html',
       syncStatus: 'synced',
     },
     {
@@ -180,7 +181,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Primary peak Tuesday lunch lactate threshold stimulus (55m fits 45–60m window).',
       priorityTier: 'primary_peak',
-      deepLink: '../biegatak/dist/index.html',
+      deepLink: '/biegatak/dist/index.html',
       intervalsSteps: [
         { type: 'warmup', durationSec: 900, targetPace: '5:25/km', targetHrZone: 'Z2', description: 'Warmup + 3 strides' },
         { type: 'work', durationSec: 1200, targetPace: '4:15/km', targetHrZone: 'Z4', description: '20m Threshold @ 4:15/km' },
@@ -209,7 +210,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Stacked on Tuesday evening (after 6pm) following lunch quality run so legs get 48h+ before Thursday.',
       priorityTier: 'secondary_build',
-      deepLink: '../strength/',
+      deepLink: '/strength/index.html',
       exercises: ['Trap Bar Deadlift 3x5', 'Bulgarian Split Squat 3x6', 'Soleus Calf Raise 3x12'],
       syncStatus: 'synced',
     },
@@ -234,7 +235,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Mid-week lunch aerobic power touchpoint spaced 48h from threshold.',
       priorityTier: 'primary_peak',
-      deepLink: '../biegatak/dist/index.html',
+      deepLink: '/biegatak/dist/index.html',
       syncStatus: 'synced',
     },
     {
@@ -258,7 +259,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Friday evening upper-body and trunk stability while preserving leg freshness for Sunday long run.',
       priorityTier: 'secondary_build',
-      deepLink: '../strength/',
+      deepLink: '/strength/index.html',
       exercises: ['Pull-ups 4x6', 'Overhead Press 3x8', 'Pallof Press 3x12'],
       syncStatus: 'synced',
     },
@@ -283,7 +284,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Sunday anytime endurance anchor with controlled aerobic finish.',
       priorityTier: 'primary_peak',
-      deepLink: '../biegatak/dist/index.html',
+      deepLink: '/biegatak/dist/index.html',
       syncStatus: 'synced',
     },
   ];
@@ -348,6 +349,17 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
               : detectedHoliday?.name;
           const isFlexibleDay = isWeekendIso(date) || isIrishBankHoliday;
 
+          const parsedMax = Number(anyRaw.maxHours);
+          const safeMaxHours =
+            anyRaw.maxHours !== undefined &&
+            anyRaw.maxHours !== null &&
+            anyRaw.maxHours !== '' &&
+            Number.isFinite(parsedMax)
+              ? Math.max(0, parsedMax)
+              : isFlexibleDay
+                ? 3.0
+                : 2.0;
+
           if (typeof anyRaw.lunch === 'boolean' && typeof anyRaw.anytime === 'boolean') {
             return {
               date,
@@ -356,7 +368,7 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
               anytime: anyRaw.anytime,
               isIrishBankHoliday,
               holidayName,
-              maxHours: Math.max(0, Number(anyRaw.maxHours) || 0),
+              maxHours: safeMaxHours,
             };
           }
 
@@ -369,7 +381,7 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
             anytime: isFlexibleDay ? hadAnyLegacy : false,
             isIrishBankHoliday,
             holidayName,
-            maxHours: Math.max(0, Number(anyRaw.maxHours) || (isFlexibleDay ? 3.0 : 2.0)),
+            maxHours: safeMaxHours,
           };
         })
       : createDefaultAvailability(weekStartIso);
@@ -394,8 +406,19 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
       ...s,
       slot,
       startTime,
+      deepLink: resolveSportDeepLink(s.sport, s.deepLink),
     };
   });
+
+  const stagedProposal = state.stagedProposal
+    ? {
+        ...state.stagedProposal,
+        proposedSessions: (state.stagedProposal.proposedSessions || []).map((s) => ({
+          ...s,
+          deepLink: resolveSportDeepLink(s.sport, s.deepLink),
+        })),
+      }
+    : null;
 
   return {
     ...state,
@@ -406,6 +429,7 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
       availability,
     },
     sessions,
+    stagedProposal,
   };
 }
 
@@ -1075,7 +1099,11 @@ async function pushApprovedPlanToSiblingAppsCloud(
 export async function syncSztabToCloud(
   state: SztabPersistedState,
   deps: CloudSyncDeps = {},
-  options: { pushToApps?: boolean } = {},
+  options: {
+    pushToApps?: boolean;
+    keepalive?: boolean;
+    onMergedState?: (merged: SztabPersistedState) => void;
+  } = {},
 ): Promise<CloudSyncStatus> {
   const pushToApps = options.pushToApps ?? true;
   saveLocalSztabState(state);
@@ -1097,6 +1125,7 @@ export async function syncSztabToCloud(
     fetchFn('/api/sync/state/sztab', {
       method: 'PUT',
       credentials: 'same-origin',
+      keepalive: options.keepalive,
       headers: {
         'Content-Type': 'application/json',
       },
@@ -1117,10 +1146,21 @@ export async function syncSztabToCloud(
       const conflict = (await res.json().catch(() => null)) as {
         serverRevision?: number;
         serverState?: SztabPersistedState;
+        serverUpdatedAt?: string;
       } | null;
       const serverRev = Number(conflict?.serverRevision ?? rev);
       writeSyncRevision(serverRev);
-      const merged = mergeSztabStates(state, conflict?.serverState);
+      const normalizedServer =
+        conflict?.serverState && conflict.serverState.config && Array.isArray(conflict.serverState.sessions)
+          ? normalizeSztabState({
+              ...conflict.serverState,
+              updatedAt: conflict.serverState.updatedAt || conflict.serverUpdatedAt,
+              localApiKeys: state.localApiKeys,
+            })
+          : undefined;
+      const merged = normalizeSztabState(mergeSztabStates(state, normalizedServer));
+      saveLocalSztabState(merged);
+      options.onMergedState?.(merged);
       res = await uploadPayload(merged, serverRev);
     }
 
@@ -1192,11 +1232,13 @@ export async function syncSztabToCloud(
 
 export async function pullSztabFromCloud(
   deps: CloudSyncDeps = {},
+  currentLocal?: SztabPersistedState,
 ): Promise<{
   state: SztabPersistedState;
   status: CloudSyncStatus;
+  needsPush?: boolean;
 }> {
-  const local = loadLocalSztabState();
+  const local = currentLocal ? normalizeSztabState(currentLocal) : loadLocalSztabState();
   const user = await getCloudIdentityUser(deps);
   if (!user) {
     return {
@@ -1216,6 +1258,8 @@ export async function pullSztabFromCloud(
       const remote = (await res.json().catch(() => null)) as {
         revision?: number;
         state?: SztabPersistedState | null;
+        clientUpdatedAt?: string;
+        serverUpdatedAt?: string;
       } | null;
       if (typeof remote?.revision === 'number') {
         writeSyncRevision(remote.revision);
@@ -1223,6 +1267,8 @@ export async function pullSztabFromCloud(
       if (remote?.state && remote.state.config && Array.isArray(remote.state.sessions)) {
         const normalizedRemote = normalizeSztabState({
           ...remote.state,
+          updatedAt:
+            remote.state.updatedAt || remote.clientUpdatedAt || remote.serverUpdatedAt,
           localApiKeys: local.localApiKeys,
         });
         const localTs = getStateTimestamp(local);
@@ -1237,6 +1283,7 @@ export async function pullSztabFromCloud(
         }
         return {
           state: merged,
+          needsPush: localTs > remoteTs,
           status: {
             signedIn: true,
             userEmail: user.email,
@@ -1248,6 +1295,7 @@ export async function pullSztabFromCloud(
       // Signed in, but no remote sztab state saved yet -> keep local & mark cloud ready
       return {
         state: local,
+        needsPush: Boolean(local.updatedAt),
         status: {
           signedIn: true,
           userEmail: user.email,

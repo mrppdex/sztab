@@ -505,4 +505,91 @@ describe('domain adapters & director round-table', () => {
       delete (globalThis as any).window;
     }
   });
+
+  it('forwards previousProposedSessions and revisionFeedback in revision mode and includes CruxLab drills', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const cfg = {
+      ...demo.config,
+      aiProvider: 'deepseek' as const,
+      aiModel: 'deepseek-chat',
+    };
+
+    const capturedBodies: any[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('api.deepseek.com')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        capturedBodies.push(body);
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Revised plan per athlete feedback.',
+                    negotiation: [
+                      {
+                        round: 2,
+                        speaker: 'director',
+                        stance: 'approve',
+                        message: 'Applied revision feedback.',
+                      },
+                    ],
+                    sessions: [
+                      {
+                        id: 'rev-run-1',
+                        sport: 'biegatak',
+                        date: '2026-12-08',
+                        slot: 'lunch',
+                        startTime: '12:30',
+                        durationMin: 45,
+                        title: 'Easy Aerobic Run',
+                        category: 'easy_run',
+                        intensity: 'low',
+                        rpe: 4,
+                        rationale: 'Moved per feedback.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 503, text: async () => 'fallback' };
+    });
+
+    const proposal = await runDirectorRoundTable(
+      cfg,
+      demo.sessions,
+      [],
+      { deepseek: 'sk-test' },
+      mockFetch as unknown as typeof fetch,
+      {
+        previousProposedSessions: demo.sessions,
+        revisionFeedback: 'Swap Tuesday threshold to Wednesday easy run',
+      },
+    );
+
+    const directorCall = capturedBodies.find((b) =>
+      String(b.messages?.[0]?.content || '').includes('REVISION MODE'),
+    );
+    expect(directorCall).toBeDefined();
+    expect(directorCall.messages[1].content).toContain('Swap Tuesday threshold to Wednesday easy run');
+    expect(directorCall.messages[1].content).toContain('currentProposedPlan');
+    expect(
+      proposal.negotiationTrace.some((t) =>
+        t.message.includes('Swap Tuesday threshold to Wednesday easy run'),
+      ),
+    ).toBe(true);
+
+    // Offline CruxLab sessions include structured exercises and canonical deepLink
+    const offline = await runDirectorRoundTable(demo.config, demo.sessions, demo.busyBlocks);
+    const climb = offline.proposedSessions.find((s) => s.sport === 'cruxlab');
+    expect(climb).toBeDefined();
+    expect(climb?.deepLink).toBe('/cruxlab/dist/index.html');
+    expect(climb?.exercises?.length).toBeGreaterThan(0);
+  });
 });

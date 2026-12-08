@@ -36,6 +36,7 @@ interface AgentRoundTableProps {
   onRunRoundTable: () => void;
   onApproveProposal: () => void;
   onDiscardProposal: () => void;
+  onReviseProposal?: (feedback: string) => void | Promise<void>;
   onReviewInCalendar?: () => void;
   onLifeHappened: (event: LifeHappenedEvent) => void;
 }
@@ -145,6 +146,7 @@ export function AgentRoundTable({
   onRunRoundTable,
   onApproveProposal,
   onDiscardProposal,
+  onReviseProposal,
   onReviewInCalendar,
   onLifeHappened,
 }: AgentRoundTableProps) {
@@ -152,6 +154,7 @@ export function AgentRoundTable({
   const [lifeSeverity, setLifeSeverity] = useState<LifeHappenedEvent['severity']>('moderate');
   const [lifeDate, setLifeDate] = useState<string>(weekDates[2] ?? weekDates[0] ?? '');
   const [lifeSessionId, setLifeSessionId] = useState<string>('');
+  const [revisionText, setRevisionText] = useState('');
 
   const handleTriggerLife = () => {
     onLifeHappened({
@@ -228,8 +231,44 @@ export function AgentRoundTable({
         </div>
       </section>
 
-      {/* Quick Athlete Proposal Input before/during Re-Run */}
-      {onSetDirectorPrompt && (
+      {/* Text Feedback on Devised Plan (when staged) or Pre-Run Brief */}
+      {stagedProposal && onReviseProposal ? (
+        <section className="sztab-card p-4 space-y-2 border-sky-500/35 bg-sky-500/5" aria-label="Text Feedback on Devised Plan">
+          <label
+            htmlFor="rt-revision-feedback"
+            className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+          >
+            Text Feedback on Devised Plan
+          </label>
+          <form
+            className="flex flex-col sm:flex-row gap-2"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const trimmed = revisionText.trim();
+              if (!trimmed || isNegotiating) return;
+              await onReviseProposal(trimmed);
+              setRevisionText('');
+            }}
+          >
+            <textarea
+              id="rt-revision-feedback"
+              rows={2}
+              value={revisionText}
+              onChange={(e) => setRevisionText(e.target.value)}
+              placeholder="Write feedback to revise the proposed plan (e.g., 'Swap Tuesday threshold to Thursday, make Friday strength lighter, keep Sunday long run 80m')…"
+              className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+            />
+            <button
+              type="submit"
+              disabled={isNegotiating || !revisionText.trim()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50 cursor-pointer shrink-0 self-end sm:self-stretch"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isNegotiating ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{isNegotiating ? 'Revising…' : 'Revise Plan with Feedback'}</span>
+            </button>
+          </form>
+        </section>
+      ) : onSetDirectorPrompt ? (
         <section className="sztab-card p-4 space-y-2" aria-label="Proposals for AI Director">
           <label
             htmlFor="rt-director-prompt"
@@ -257,7 +296,7 @@ export function AgentRoundTable({
             </button>
           </div>
         </section>
-      )}
+      ) : null}
 
       {/* Negotiation Trace + Staged Diff */}
       {isNegotiating && (
