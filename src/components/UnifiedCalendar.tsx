@@ -4,10 +4,13 @@ import {
   Calendar as CalendarIcon,
   CalendarPlus,
   CheckCircle2,
+  Download,
   ExternalLink,
   GitBranch,
   GripVertical,
   Info,
+  Link2,
+  Link2Off,
   RefreshCw,
   Sparkles,
   X,
@@ -37,10 +40,15 @@ interface UnifiedCalendarProps {
   availability: DayAvailability[];
   gcalDiff: GCalSyncDiff;
   gcalSyncing: boolean;
+  gcalConnected?: boolean;
+  gcalClientIdConfigured?: boolean;
   gcalLastSyncAt?: string;
   onMoveSession: (sessionId: string, newDate: string, newSlot: TimeSlot) => void;
+  onConnectGCal?: () => void;
+  onDisconnectGCal?: () => void;
   onReadGCalBusy: () => void;
   onSyncGCal: () => void;
+  onDownloadIcs?: () => void;
 }
 
 type ArcFilter = 'all' | 'interference' | 'synergy' | 'off';
@@ -86,10 +94,15 @@ export function UnifiedCalendar({
   availability,
   gcalDiff,
   gcalSyncing,
+  gcalConnected = false,
+  gcalClientIdConfigured = false,
   gcalLastSyncAt,
   onMoveSession,
+  onConnectGCal,
+  onDisconnectGCal,
   onReadGCalBusy,
   onSyncGCal,
+  onDownloadIcs,
 }: UnifiedCalendarProps) {
   const [viewMode, setViewMode] = useState<'week' | 'month'>('week');
   const [arcFilter, setArcFilter] = useState<ArcFilter>('all');
@@ -301,16 +314,50 @@ export function UnifiedCalendar({
         <section className="sztab-card p-4 border-blue-500/40 bg-blue-500/5 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
-                <CalendarIcon className="h-4 w-4 text-blue-500" aria-hidden="true" />
-                Google Calendar Diff &amp; Two-Way Push
-              </h3>
-              <p className="text-xs text-[var(--text-muted)]">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
+                  <CalendarIcon className="h-4 w-4 text-blue-500" aria-hidden="true" />
+                  Google Calendar Diff &amp; Two-Way Push
+                </h3>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    gcalConnected
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  {gcalConnected ? 'Connected' : 'Not Connected'}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
                 Idempotent sync using <code>extendedProperties.private.sztabSessionId</code>.
                 {gcalLastSyncAt ? ` Last synced: ${new Date(gcalLastSyncAt).toLocaleTimeString()}` : ''}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {gcalConnected && onDisconnectGCal ? (
+                <button
+                  type="button"
+                  onClick={onDisconnectGCal}
+                  disabled={gcalSyncing}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                >
+                  <Link2Off className="h-3.5 w-3.5" aria-hidden="true" />
+                  Disconnect
+                </button>
+              ) : (
+                onConnectGCal && (
+                  <button
+                    type="button"
+                    onClick={onConnectGCal}
+                    disabled={gcalSyncing}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-500/25 cursor-pointer"
+                  >
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Connect Google Calendar
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 onClick={onReadGCalBusy}
@@ -329,8 +376,26 @@ export function UnifiedCalendar({
                 <CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" />
                 Push {gcalDiff.toCreate.length + gcalDiff.toUpdate.length} Events
               </button>
+              {onDownloadIcs && (
+                <button
+                  type="button"
+                  onClick={onDownloadIcs}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Download .ics
+                </button>
+              )}
             </div>
           </div>
+
+          {!gcalClientIdConfigured && (
+            <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              Direct two-way sync requires a Google OAuth Web Client ID in{' '}
+              <strong>Command → Cloud Vault &amp; API Keys</strong> (Authorized JS Origin:{' '}
+              <code>https://www.pawelpiela.com</code>), or use <strong>Download .ics</strong> for instant one-click import.
+            </p>
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">

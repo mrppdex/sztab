@@ -1,6 +1,7 @@
 import {
   allocateSportDurations,
   findBestPlacement,
+  rebalanceSportTargetVolume,
   scaleDurationAndLoad,
 } from '../engine/slotScheduler.ts';
 import type {
@@ -362,25 +363,20 @@ export async function proposeBiegatakSessions(
     }
   }
 
-  // Fit durations proportionally to user's maxHoursPerWeek
+  // Fit durations proportionally to user's target weekly hours
   const targetDurations = allocateSportDurations(
     selectedTemplates.map((t) => t.durationMin),
     dir.maxHoursPerWeek,
     30,
-    130,
+    150,
   );
 
-  const maxMinutes = Math.round(dir.maxHoursPerWeek * 60);
-  let usedMinutes = 0;
-  const sessions: SztabSession[] = [];
+  let sessions: SztabSession[] = [];
   const allScheduled = [...existingSessions];
 
   for (let idx = 0; idx < selectedTemplates.length; idx++) {
     const tpl = selectedTemplates[idx];
-    const remainingBudget = maxMinutes - usedMinutes;
-    if (remainingBudget < 25) break;
-
-    const desiredDuration = Math.min(targetDurations[idx] ?? tpl.durationMin, remainingBudget);
+    const desiredDuration = targetDurations[idx] ?? tpl.durationMin;
     const placement = findBestPlacement(config, allScheduled, busyBlocks, {
       preferredDayOffsets: [tpl.dayOffset],
       preferredSlots: tpl.preferredSlots,
@@ -389,7 +385,6 @@ export async function proposeBiegatakSessions(
     });
     if (!placement) continue;
 
-    const finalDuration = Math.min(placement.durationMin, remainingBudget);
     const baseSession: SztabSession = {
       id: `sz-run-${placement.date}-${tpl.category}-${idx}`,
       sport: 'biegatak',
@@ -412,21 +407,26 @@ export async function proposeBiegatakSessions(
       rationale: tpl.rationale,
       priorityTier: dir.priorityTier,
       deepLink: '../biegatak/dist/index.html',
-      intervalsSteps: buildSteps(tpl.category, finalDuration),
+      intervalsSteps: buildSteps(tpl.category, placement.durationMin),
       syncStatus: 'staged',
     };
 
-    const scaled = scaleDurationAndLoad(baseSession, finalDuration);
+    const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
     scaled.intervalsSteps = buildSteps(tpl.category, scaled.durationMin);
 
     sessions.push(scaled);
     allScheduled.push(scaled);
-    usedMinutes += scaled.durationMin;
   }
+
+  sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => ({
+    ...s,
+    intervalsSteps: buildSteps(s.category, s.durationMin),
+  }));
+  const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
 
   return {
     sessions,
-    note: `BiegaTak proposed ${sessions.length}/${dir.maxSessionsPerWeek} run(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h cap) under ${dir.priorityTier} tier.`,
+    note: `BiegaTak scheduled ${sessions.length}/${dir.maxSessionsPerWeek} run(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) under ${dir.priorityTier} tier.`,
     usedLiveApi: false,
   };
 }

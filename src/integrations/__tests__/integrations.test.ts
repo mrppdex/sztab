@@ -8,9 +8,11 @@ import {
   syncSztabToCloud,
 } from '../cloudSync.ts';
 import {
+  buildGCalEventBody,
   computeGCalSyncDiff,
   ensureSztabCalendar,
   readPrimaryBusySlots,
+  requestGoogleCalendarToken,
   syncPlanToGoogleCalendar,
 } from '../googleCalendar.ts';
 import { sztabActions } from '../../store/useSztabStore.ts';
@@ -82,6 +84,37 @@ describe('Google Calendar REST v3 integration', () => {
     expect(res.updated).toBe(1);
     expect(res.created).toBe(demo.sessions.length - 1);
     expect(res.deleted).toBe(1);
+    expect(Object.keys(res.eventIds).length).toBe(demo.sessions.length);
+
+    const eventBody = buildGCalEventBody(demo.sessions[0]);
+    expect(eventBody.start.timeZone).toBeTruthy();
+    expect(eventBody.start.dateTime).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00$/);
+  });
+
+  it('requests OAuth token via Google Identity Services initTokenClient', async () => {
+    const mockRequest = vi.fn();
+    (globalThis as any).window = {
+      google: {
+        accounts: {
+          oauth2: {
+            initTokenClient: vi.fn((cfg: any) => {
+              mockRequest.mockImplementation(() => {
+                cfg.callback({ access_token: 'ya29.mock-token', expires_in: 3600 });
+              });
+              return { requestAccessToken: mockRequest };
+            }),
+          },
+        },
+      },
+    };
+    try {
+      const tokenRes = await requestGoogleCalendarToken('12345.apps.googleusercontent.com');
+      expect(tokenRes.accessToken).toBe('ya29.mock-token');
+      expect(tokenRes.expiresIn).toBe(3600);
+      expect(mockRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (globalThis as any).window;
+    }
   });
 });
 

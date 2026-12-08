@@ -22,6 +22,7 @@ import {
 import {
   ensureSztabCalendar,
   readPrimaryBusySlots,
+  requestGoogleCalendarToken,
   syncPlanToGoogleCalendar,
 } from '../integrations/googleCalendar.ts';
 import type {
@@ -61,6 +62,7 @@ export interface SztabStoreSnapshot {
   lastMessage: string | null;
   whatIfComparisons: WhatIfComparison[];
   gcalAccessToken: string | null;
+  gcalLastSyncAt?: string;
   // Derived telemetry
   edges: CausalEdge[];
   forecast: DailyLoadPoint[];
@@ -80,6 +82,7 @@ function buildDerived(
     lastMessage: string | null;
     whatIfComparisons: WhatIfComparison[];
     gcalAccessToken: string | null;
+    gcalTokenExpiresAt: number | null;
   },
 ): SztabStoreSnapshot {
   const edges = analyzeCausalEdges(persisted.sessions);
@@ -104,6 +107,7 @@ function buildDerived(
     historicalLoad: persisted.historicalLoad,
     localApiKeys: persisted.localApiKeys ?? {},
     ...extras,
+    gcalLastSyncAt: persisted.gcalLastSyncAt,
     edges,
     forecast,
     systemTotals,
@@ -120,6 +124,7 @@ let extrasState = {
   lastMessage: null as string | null,
   whatIfComparisons: [] as WhatIfComparison[],
   gcalAccessToken: null as string | null,
+  gcalTokenExpiresAt: null as number | null,
 };
 
 let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
@@ -547,15 +552,58 @@ export const sztabActions = {
     });
   },
 
-  setGCalToken(gcalAccessToken: string | null) {
-    emit(undefined, { gcalAccessToken });
+  setGCalToken(gcalAccessToken: string | null, expiresInSec = 3600) {
+    emit(undefined, {
+      gcalAccessToken,
+      gcalTokenExpiresAt: gcalAccessToken ? Date.now() + expiresInSec * 1000 : null,
+    });
+  },
+
+  disconnectGoogleCalendar() {
+    emit(undefined, {
+      gcalAccessToken: null,
+      gcalTokenExpiresAt: null,
+      lastMessage: 'Disconnected Google Calendar session.',
+    });
+  },
+
+  async connectGoogleCalendar(): Promise<string> {
+    if (
+      extrasState.cloudStatus.signedIn &&
+      !persistedState.localApiKeys?.gcalClientId
+    ) {
+      await sztabActions.refreshCloudSecrets();
+    }
+    const clientId = persistedState.localApiKeys?.gcalClientId?.trim() || '';
+    if (!clientId) {
+      const msg =
+        'Google OAuth Client ID is not configured. Add it in Command -> Cloud Vault & API Keys or use Download .ics.';
+      emit(undefined, { lastMessage: msg });
+      throw new Error(msg);
+    }
+    try {
+      const { accessToken, expiresIn } = await requestGoogleCalendarToken(clientId);
+      emit(undefined, {
+        gcalAccessToken: accessToken,
+        gcalTokenExpiresAt: Date.now() + expiresIn * 1000,
+        lastMessage: 'Connected Google Calendar — reading busy slots…',
+      });
+      await sztabActions.fetchGCalBusySlots();
+      return accessToken;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Calendar authorization failed';
+      emit(undefined, { lastMessage: `Google Calendar auth error: ${msg}` });
+      throw err;
+    }
   },
 
   async fetchGCalBusySlots() {
-    const token = extrasState.gcalAccessToken;
+    const isExpired =
+      extrasState.gcalTokenExpiresAt !== null && Date.now() >= extrasState.gcalTokenExpiresAt;
+    const token = !isExpired ? extrasState.gcalAccessToken : null;
     if (!token) {
       emit(undefined, {
-        lastMessage: 'No Google Calendar OAuth token connected — showing demo busy blocks.',
+        lastMessage: 'Connect Google Calendar first (or keeping demo busy blocks).',
       });
       return persistedState.busyBlocks;
     }
@@ -571,9 +619,11 @@ export const sztabActions = {
   },
 
   async pushToGoogleCalendar() {
-    const token = extrasState.gcalAccessToken;
+    const isExpired =
+      extrasState.gcalTokenExpiresAt !== null && Date.now() >= extrasState.gcalTokenExpiresAt;
+    let token = !isExpired ? extrasState.gcalAccessToken : null;
     if (!token) {
-      throw new Error('Connect Google Calendar OAuth token first.');
+      token = await sztabActions.connectGoogleCalendar();
     }
     const calId =
       persistedState.config.gcalCalendarId ?? (await ensureSztabCalendar(token));
@@ -583,9 +633,15 @@ export const sztabActions = {
       persistedState.sessions,
       persistedState.config.weekStartIso,
     );
+    const nextSessions = persistedState.sessions.map((s) =>
+      res.eventIds[s.id]
+        ? { ...s, gcalEventId: res.eventIds[s.id], syncStatus: 'synced' as const }
+        : s,
+    );
     emit(
       {
         ...persistedState,
+        sessions: nextSessions,
         gcalLastSyncAt: new Date().toISOString(),
         config: { ...persistedState.config, gcalCalendarId: calId, gcalSyncEnabled: true },
       },

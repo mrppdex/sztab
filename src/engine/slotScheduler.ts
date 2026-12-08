@@ -50,14 +50,11 @@ export function normalizeStartTimeForSlot(
   if (!requestedStart || !/^\d{2}:\d{2}$/.test(requestedStart)) return fallback;
   const mins = toMinutesOfDay(requestedStart);
   if (slot === 'lunch') {
-    // Lunch window 12:00 - 13:30
     return mins >= 12 * 60 && mins <= 13 * 60 + 30 ? requestedStart : '12:30';
   }
   if (slot === 'evening') {
-    // Evening strictly after 6pm (18:00+)
     return mins >= 18 * 60 && mins <= 21 * 60 + 30 ? requestedStart : '18:30';
   }
-  // Anytime: 06:00 - 21:30
   return mins >= 6 * 60 && mins <= 21 * 60 + 30 ? requestedStart : fallback;
 }
 
@@ -99,6 +96,38 @@ export function scaleDurationAndLoad(
   };
 }
 
+/**
+ * Down-regulates a session's physiological LOAD (intensity, RPE, TSS/system loads)
+ * while PRESERVING its duration/volume.
+ */
+export function modulateSessionLoad(
+  session: SztabSession,
+  factor: number,
+  reason: string,
+): SztabSession {
+  const safeFactor = Math.max(0.55, Math.min(1, factor));
+  return {
+    ...session,
+    intensity:
+      safeFactor <= 0.72
+        ? 'low'
+        : session.intensity === 'max'
+          ? 'high'
+          : session.intensity === 'high'
+            ? 'moderate'
+            : session.intensity,
+    rpe: Math.max(3, Math.round(session.rpe * safeFactor)),
+    systemLoad: {
+      aerobic_cardio: Math.max(6, Math.round(session.systemLoad.aerobic_cardio * safeFactor)),
+      muscular_eccentric: Math.max(4, Math.round(session.systemLoad.muscular_eccentric * safeFactor)),
+      tendon_pulley: Math.max(4, Math.round(session.systemLoad.tendon_pulley * safeFactor)),
+      cns_metabolic: Math.max(6, Math.round(session.systemLoad.cns_metabolic * safeFactor)),
+      totalTss: Math.max(15, Math.round(session.systemLoad.totalTss * safeFactor)),
+    },
+    rationale: `${session.rationale} [Load adjusted: ${reason}]`,
+  };
+}
+
 export interface PlacementRequest {
   preferredDayOffsets: number[];
   preferredSlots?: TimeSlot[];
@@ -115,9 +144,11 @@ export interface PlacementResult {
 }
 
 /**
- * Finds the best valid (date, slot, startTime, durationMin) inside the 7-day microcycle
- * strictly obeying availability, Lunch (45-60m) vs Evening (18:00+) vs Anytime (wknd/IE hol),
- * day.maxHours, doubleDayAllowed, and Google Calendar busy blocks.
+ * Finds the best valid (date, slot, startTime, durationMin) inside the 7-day microcycle.
+ * Preserves target session count by trying progressively more flexible placement passes:
+ *  - Pass 0: single-session preferred days, respects avoidDates, day.maxHours, busyBlocks
+ *  - Pass 1: allows double-days (when doubleDayAllowed) & relaxes avoidDates, still respects open slots & day.maxHours
+ *  - Pass 2: preserves target volume even if daily hour soft cap is tight, still strictly obeying open slots & Lunch <= 60m
  */
 export function findBestPlacement(
   config: OrchestrationConfig,
@@ -128,7 +159,6 @@ export function findBestPlacement(
   const days = config.availability;
   if (days.length === 0) return null;
 
-  // Build ordered candidate indices: preferred first, then remaining days
   const orderedIndices: number[] = [];
   for (const idx of req.preferredDayOffsets) {
     if (idx >= 0 && idx < days.length && !orderedIndices.includes(idx)) {
@@ -139,20 +169,18 @@ export function findBestPlacement(
     if (!orderedIndices.includes(i)) orderedIndices.push(i);
   }
 
-  // Two passes: pass 0 respects avoidDates & busyBlocks & single-session-per-day preference;
-  // pass 1 relaxes avoidDates & allows double days (when doubleDayAllowed) if needed.
-  for (const pass of [0, 1]) {
+  for (const pass of [0, 1, 2]) {
     for (const dayIdx of orderedIndices) {
       const avail = days[dayIdx];
       if (!avail || avail.maxHours <= 0) continue;
       if (pass === 0 && req.avoidDates?.has(avail.date)) continue;
 
       const daySessions = existingSessions.filter((s) => s.date === avail.date);
-      if (pass === 0 && daySessions.length > 0 && !config.doubleDayAllowed) continue;
-      if (daySessions.length > 0 && !config.doubleDayAllowed) continue;
-      if (daySessions.length >= 2) continue;
+      const maxPerDay = config.doubleDayAllowed ? 2 : pass === 2 ? 2 : 1;
+      if (pass === 0 && daySessions.length > 0) continue;
+      if (daySessions.length >= maxPerDay) continue;
       if (
-        pass === 0 &&
+        pass < 2 &&
         req.avoidSameSportOnDay &&
         daySessions.some((s) => s.sport === req.avoidSameSportOnDay)
       ) {
@@ -161,12 +189,11 @@ export function findBestPlacement(
 
       const usedDayMin = daySessions.reduce((sum, s) => sum + s.durationMin, 0);
       const remainingDayMin = Math.floor(avail.maxHours * 60) - usedDayMin;
-      if (remainingDayMin < 25) continue;
+      if (pass < 2 && remainingDayMin < 30) continue;
 
       const openSlots = getOpenSlotsForDay(avail);
       if (openSlots.length === 0) continue;
 
-      // Order slots: if desiredDurationMin > 60, prefer 'anytime' or 'evening' over 'lunch'
       const defaultOrder: TimeSlot[] =
         req.desiredDurationMin > LUNCH_MAX_MINUTES
           ? ['anytime', 'evening', 'lunch']
@@ -180,15 +207,17 @@ export function findBestPlacement(
 
       for (const slot of slotPriority) {
         if (!openSlots.includes(slot)) continue;
-        // Avoid two sessions in the same weekday slot
         if (slot !== 'anytime' && daySessions.some((s) => s.slot === slot)) continue;
 
-        let durationMin = Math.min(req.desiredDurationMin, remainingDayMin);
+        let durationMin =
+          pass < 2 ? Math.min(req.desiredDurationMin, remainingDayMin) : req.desiredDurationMin;
         if (slot === 'lunch') {
-          durationMin = Math.min(durationMin, LUNCH_MAX_MINUTES);
+          durationMin = Math.max(LUNCH_MIN_MINUTES, Math.min(durationMin, LUNCH_MAX_MINUTES));
+          if (req.desiredDurationMin < LUNCH_MIN_MINUTES) {
+            durationMin = Math.max(25, req.desiredDurationMin);
+          }
         }
-        durationMin = Math.max(25, Math.floor(durationMin / 5) * 5);
-        if (durationMin > remainingDayMin) continue;
+        durationMin = Math.max(25, Math.round(durationMin / 5) * 5);
 
         const startTime = defaultStartTimeForSlot(slot, daySessions);
         if (pass === 0 && overlapsBusyBlock(avail.date, startTime, durationMin, busyBlocks)) {
@@ -210,51 +239,134 @@ export function findBestPlacement(
 
 /**
  * Computes per-session target durations (in 5-min increments) for a sport so that
- * `count` sessions fit cleanly inside `maxHoursPerWeek` and utilize the requested budget.
+ * `baseDurations.length` sessions HIT the athlete's target weekly hours (`targetHoursPerWeek`),
+ * treating hours as a training volume direction rather than an upper cap to slash.
  */
 export function allocateSportDurations(
   baseDurations: number[],
-  maxHoursPerWeek: number,
+  targetHoursPerWeek: number,
   minSessionMin = 30,
-  maxSessionMin = 120,
+  maxSessionMin = 150,
 ): number[] {
-  if (baseDurations.length === 0 || maxHoursPerWeek <= 0) return [];
-  const budgetMin = Math.round(maxHoursPerWeek * 60);
+  if (baseDurations.length === 0 || targetHoursPerWeek <= 0) return [];
+  const targetMin = Math.round((targetHoursPerWeek * 60) / 5) * 5;
   const rawTotal = baseDurations.reduce((a, b) => a + b, 0);
   if (rawTotal <= 0) return baseDurations;
 
-  const scale = budgetMin / rawTotal;
+  const scale = targetMin / rawTotal;
   const scaled = baseDurations.map((d) => {
     const raw = Math.round((d * scale) / 5) * 5;
     return Math.max(minSessionMin, Math.min(maxSessionMin, raw));
   });
 
-  // Ensure total never exceeds budgetMin
+  // Reconcile rounding difference so sum matches targetMin cleanly
   let total = scaled.reduce((a, b) => a + b, 0);
-  while (total > budgetMin) {
-    // Trim 5m from the longest session above 25m
-    let maxIdx = -1;
-    let maxVal = 25;
-    for (let i = 0; i < scaled.length; i++) {
-      if (scaled[i] > maxVal) {
-        maxVal = scaled[i];
-        maxIdx = i;
+  let guard = 0;
+  while (total !== targetMin && guard < 100) {
+    guard++;
+    if (total < targetMin) {
+      let bestIdx = -1;
+      let minVal = maxSessionMin;
+      for (let i = 0; i < scaled.length; i++) {
+        if (scaled[i] < maxSessionMin && scaled[i] <= minVal) {
+          minVal = scaled[i];
+          bestIdx = i;
+        }
       }
+      if (bestIdx === -1) break;
+      scaled[bestIdx] += 5;
+      total += 5;
+    } else {
+      let bestIdx = -1;
+      let maxVal = minSessionMin;
+      for (let i = 0; i < scaled.length; i++) {
+        if (scaled[i] > maxVal) {
+          maxVal = scaled[i];
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) break;
+      scaled[bestIdx] -= 5;
+      total -= 5;
     }
-    if (maxIdx === -1) break;
-    scaled[maxIdx] -= 5;
-    total -= 5;
   }
 
   return scaled;
 }
 
 /**
- * Hard constraint enforcer applied to AI-generated (or deterministic) session lists:
+ * Redistributes minutes across a sport's scheduled sessions so that if any weekday Lunch
+ * session was capped at 60m, the remaining target minutes shift to Evening or Anytime
+ * sessions — preserving the athlete's target weekly volume!
+ */
+export function rebalanceSportTargetVolume(
+  sessions: SztabSession[],
+  sport: SportId,
+  targetHoursPerWeek: number,
+): SztabSession[] {
+  const sportIndices: number[] = [];
+  for (let i = 0; i < sessions.length; i++) {
+    if (sessions[i].sport === sport) sportIndices.push(i);
+  }
+  if (sportIndices.length === 0 || targetHoursPerWeek <= 0) return sessions;
+
+  const targetMin = Math.round((targetHoursPerWeek * 60) / 5) * 5;
+  const out = [...sessions];
+
+  const currentTotal = () =>
+    sportIndices.reduce((sum, idx) => sum + out[idx].durationMin, 0);
+
+  let diff = targetMin - currentTotal();
+  let guard = 0;
+
+  while (diff >= 5 && guard < 120) {
+    guard++;
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (const idx of sportIndices) {
+      const s = out[idx];
+      const cap = s.slot === 'lunch' ? LUNCH_MAX_MINUTES : 150;
+      if (s.durationMin + 5 > cap) continue;
+      const slotWeight = s.slot === 'anytime' ? 300 : s.slot === 'evening' ? 200 : 100;
+      const score = slotWeight + (cap - s.durationMin);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx === -1) break;
+    out[bestIdx] = scaleDurationAndLoad(out[bestIdx], out[bestIdx].durationMin + 5);
+    diff = targetMin - currentTotal();
+  }
+
+  while (diff <= -15 && guard < 240) {
+    guard++;
+    let bestIdx = -1;
+    let longest = 35;
+    for (const idx of sportIndices) {
+      const s = out[idx];
+      const floor = s.slot === 'lunch' ? LUNCH_MIN_MINUTES : 35;
+      if (s.durationMin - 5 >= floor && s.durationMin > longest) {
+        longest = s.durationMin;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx === -1) break;
+    out[bestIdx] = scaleDurationAndLoad(out[bestIdx], out[bestIdx].durationMin - 5);
+    diff = targetMin - currentTotal();
+  }
+
+  return out;
+}
+
+/**
+ * Enforces slot/availability/Irish-holiday rules on AI-generated or deterministic sessions
+ * while PRESERVING the athlete's target weekly volume (sessions & hours) per sport:
  * - Drops excluded sports
- * - Enforces maxSessionsPerWeek & maxHoursPerWeek per sport
- * - Enforces availability dates, open slots, Lunch <= 60m, Evening >= 18:00,
- *   day.maxHours, and doubleDayAllowed.
+ * - Keeps all sessions inside the 7-day microcycle and in open slots
+ * - Enforces Lunch <= 60m, Evening >= 18:00, and Weekend/IE Bank Holiday Anytime
+ * - Redistributes any lunch-capped minutes to Evening/Anytime sessions of the same sport
+ *   so total weekly hours stay aligned with the athlete's target volume.
  */
 export function enforcePlanConstraints(
   sessions: SztabSession[],
@@ -262,9 +374,8 @@ export function enforcePlanConstraints(
   busyBlocks: CalendarBusyBlock[] = [],
 ): SztabSession[] {
   const availByDate = new Map(config.availability.map((a) => [a.date, a]));
-  const accepted: SztabSession[] = [];
+  let accepted: SztabSession[] = [];
   const sportCounts: Record<SportId, number> = { biegatak: 0, fieldwork: 0, cruxlab: 0 };
-  const sportMinutes: Record<SportId, number> = { biegatak: 0, fieldwork: 0, cruxlab: 0 };
 
   for (const raw of sessions) {
     const dir = config.sportDirectives[raw.sport];
@@ -272,31 +383,22 @@ export function enforcePlanConstraints(
     if (dir.maxSessionsPerWeek <= 0 || dir.maxHoursPerWeek <= 0) continue;
     if (sportCounts[raw.sport] >= dir.maxSessionsPerWeek) continue;
 
-    const maxSportMin = Math.round(dir.maxHoursPerWeek * 60);
-    const remainingSportMin = maxSportMin - sportMinutes[raw.sport];
-    if (remainingSportMin < 20) continue;
-
-    let desiredDuration = Math.min(raw.durationMin, remainingSportMin);
+    let desiredDuration = Math.max(25, Math.round(raw.durationMin / 5) * 5);
     const dayAvail = availByDate.get(raw.date);
     const daySessions = accepted.filter((s) => s.date === raw.date);
-    const usedDayMin = daySessions.reduce((sum, s) => sum + s.durationMin, 0);
     const openSlots = getOpenSlotsForDay(dayAvail);
+    const maxPerDay = config.doubleDayAllowed ? 2 : 1;
 
     const canKeepDate =
       Boolean(dayAvail) &&
       openSlots.length > 0 &&
-      (config.doubleDayAllowed ? daySessions.length < 2 : daySessions.length === 0) &&
-      Math.floor((dayAvail?.maxHours ?? 0) * 60) - usedDayMin >= 20;
+      daySessions.length < maxPerDay;
 
     let finalDate = raw.date;
     let finalSlot: TimeSlot = raw.slot;
     let finalStart = raw.startTime;
 
     if (canKeepDate && dayAvail) {
-      const remainingDayMin = Math.floor(dayAvail.maxHours * 60) - usedDayMin;
-      desiredDuration = Math.min(desiredDuration, remainingDayMin);
-
-      // Validate slot is open and not duplicated on same weekday
       const slotTaken =
         finalSlot !== 'anytime' && daySessions.some((s) => s.slot === finalSlot);
       if (!openSlots.includes(finalSlot) || slotTaken) {
@@ -324,7 +426,7 @@ export function enforcePlanConstraints(
       finalDate = placement.date;
       finalSlot = placement.slot;
       finalStart = placement.startTime;
-      desiredDuration = Math.min(placement.durationMin, remainingSportMin);
+      desiredDuration = placement.durationMin;
     }
 
     const scaled = scaleDurationAndLoad(
@@ -340,7 +442,13 @@ export function enforcePlanConstraints(
 
     accepted.push(scaled);
     sportCounts[raw.sport] += 1;
-    sportMinutes[raw.sport] += scaled.durationMin;
+  }
+
+  for (const sport of ['biegatak', 'fieldwork', 'cruxlab'] as SportId[]) {
+    const dir = config.sportDirectives[sport];
+    if (dir.included && dir.priorityTier !== 'excluded' && dir.maxHoursPerWeek > 0) {
+      accepted = rebalanceSportTargetVolume(accepted, sport, dir.maxHoursPerWeek);
+    }
   }
 
   return accepted;

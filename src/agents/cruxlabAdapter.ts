@@ -2,6 +2,7 @@ import { addDaysIso } from '../engine/loadForecast.ts';
 import {
   allocateSportDurations,
   findBestPlacement,
+  rebalanceSportTargetVolume,
   scaleDurationAndLoad,
 } from '../engine/slotScheduler.ts';
 import type {
@@ -209,20 +210,15 @@ export async function proposeCruxlabSessions(
     selectedTemplates.map((t) => t.durationMin),
     dir.maxHoursPerWeek,
     35,
-    120,
+    150,
   );
 
-  const maxMinutes = Math.round(dir.maxHoursPerWeek * 60);
-  let usedMinutes = 0;
-  const sessions: SztabSession[] = [];
+  let sessions: SztabSession[] = [];
   const allScheduled = [...existingSessions];
   const highTendonDates: string[] = [];
 
   for (let idx = 0; idx < selectedTemplates.length; idx++) {
     const tpl = selectedTemplates[idx];
-    const remainingBudget = maxMinutes - usedMinutes;
-    if (remainingBudget < 25) break;
-
     const isHighTendon =
       tpl.tendon >= 35 || tpl.intensity === 'high' || tpl.category === 'max_hang';
 
@@ -236,7 +232,7 @@ export async function proposeCruxlabSessions(
       }
     }
 
-    const desiredDuration = Math.min(targetDurations[idx] ?? tpl.durationMin, remainingBudget);
+    const desiredDuration = targetDurations[idx] ?? tpl.durationMin;
     const placement = findBestPlacement(config, allScheduled, busyBlocks, {
       preferredDayOffsets: [tpl.dayOffset],
       preferredSlots: tpl.preferredSlots,
@@ -246,7 +242,6 @@ export async function proposeCruxlabSessions(
     });
     if (!placement) continue;
 
-    const finalDuration = Math.min(placement.durationMin, remainingBudget);
     const baseSession: SztabSession = {
       id: `sz-climb-${placement.date}-${tpl.category}-${idx}`,
       sport: 'cruxlab',
@@ -272,17 +267,19 @@ export async function proposeCruxlabSessions(
       syncStatus: 'staged',
     };
 
-    const scaled = scaleDurationAndLoad(baseSession, finalDuration);
+    const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
     sessions.push(scaled);
     allScheduled.push(scaled);
-    usedMinutes += scaled.durationMin;
     if (isHighTendon) {
       highTendonDates.push(placement.date);
     }
   }
 
+  sessions = rebalanceSportTargetVolume(sessions, 'cruxlab', dir.maxHoursPerWeek);
+  const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
+
   return {
     sessions,
-    note: `CruxLab proposed ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h cap) respecting >=48h pulley recovery.`,
+    note: `CruxLab scheduled ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) respecting >=48h pulley recovery.`,
   };
 }

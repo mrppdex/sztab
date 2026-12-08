@@ -2,6 +2,7 @@ import { addDaysIso } from '../engine/loadForecast.ts';
 import {
   allocateSportDurations,
   findBestPlacement,
+  rebalanceSportTargetVolume,
   scaleDurationAndLoad,
 } from '../engine/slotScheduler.ts';
 import type {
@@ -266,18 +267,14 @@ export async function proposeFieldworkSessions(
     selectedTemplates.map((t) => t.durationMin),
     dir.maxHoursPerWeek,
     30,
-    90,
+    120,
   );
 
-  const maxMinutes = Math.round(dir.maxHoursPerWeek * 60);
-  let usedMinutes = 0;
-  const sessions: SztabSession[] = [];
+  let sessions: SztabSession[] = [];
   const allScheduled = [...peerSessions];
 
   for (let idx = 0; idx < selectedTemplates.length; idx++) {
     const tpl = selectedTemplates[idx];
-    const remainingBudget = maxMinutes - usedMinutes;
-    if (remainingBudget < 25) break;
 
     // Avoid placing heavy eccentric lower strength the day immediately before a key run
     const avoidDates = new Set<string>();
@@ -287,7 +284,7 @@ export async function proposeFieldworkSessions(
       }
     }
 
-    const desiredDuration = Math.min(targetDurations[idx] ?? tpl.durationMin, remainingBudget);
+    const desiredDuration = targetDurations[idx] ?? tpl.durationMin;
     const placement = findBestPlacement(config, allScheduled, busyBlocks, {
       preferredDayOffsets: [tpl.dayOffset],
       preferredSlots: tpl.preferredSlots,
@@ -297,7 +294,6 @@ export async function proposeFieldworkSessions(
     });
     if (!placement) continue;
 
-    const finalDuration = Math.min(placement.durationMin, remainingBudget);
     const baseSession: SztabSession = {
       id: `sz-fw-${placement.date}-${tpl.category}-${idx}`,
       sport: 'fieldwork',
@@ -324,11 +320,13 @@ export async function proposeFieldworkSessions(
       syncStatus: 'staged',
     };
 
-    const scaled = scaleDurationAndLoad(baseSession, finalDuration);
+    const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
     sessions.push(scaled);
     allScheduled.push(scaled);
-    usedMinutes += scaled.durationMin;
   }
+
+  sessions = rebalanceSportTargetVolume(sessions, 'fieldwork', dir.maxHoursPerWeek);
+  const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
 
   const suppressionNote = climbingExcluded
     ? ' (Beastmaker fingerboard suppressed because climbing is excluded)'
@@ -337,6 +335,6 @@ export async function proposeFieldworkSessions(
   return {
     sessions,
     effectiveSubFocus,
-    note: `Fieldwork proposed ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h cap) under ${effectiveSubFocus}${suppressionNote}.`,
+    note: `Fieldwork scheduled ${sessions.length}/${dir.maxSessionsPerWeek} session(s) (${Math.round((usedMinutes / 60) * 10) / 10}h / ${dir.maxHoursPerWeek}h target) under ${effectiveSubFocus}${suppressionNote}.`,
   };
 }

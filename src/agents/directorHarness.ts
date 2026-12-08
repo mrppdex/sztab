@@ -5,6 +5,7 @@ import {
   findBestPlacement,
   getOpenSlotsForDay,
   LUNCH_MAX_MINUTES,
+  modulateSessionLoad,
   normalizeStartTimeForSlot,
 } from '../engine/slotScheduler.ts';
 import type {
@@ -107,22 +108,63 @@ interface AiOrchestrationPayload {
       totalTss?: number;
     };
   }>;
+  proposedSessions?: AiOrchestrationPayload['sessions'];
+  schedule?: AiOrchestrationPayload['sessions'];
+  workouts?: AiOrchestrationPayload['sessions'];
+  plan?: { sessions?: AiOrchestrationPayload['sessions'] };
 }
 
-function extractJsonObject(raw: string): AiOrchestrationPayload | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  // Strip optional markdown code fences
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+export function extractJsonObject(raw: string): AiOrchestrationPayload | null {
+  if (!raw || typeof raw !== 'string') return null;
+  // 1. Strip <think>...</think> blocks emitted by reasoning models
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!withoutThink) return null;
+
+  // 2. Strip optional markdown code fences
+  const fenceMatch = withoutThink.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : withoutThink;
+
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start === -1 || end <= start) return null;
+  const slice = candidate.slice(start, end + 1);
+
+  let parsed: AiOrchestrationPayload | null = null;
   try {
-    return JSON.parse(candidate.slice(start, end + 1)) as AiOrchestrationPayload;
+    parsed = JSON.parse(slice) as AiOrchestrationPayload;
   } catch {
-    return null;
+    // 3. Retry after stripping trailing commas before } or ]
+    try {
+      const cleaned = slice.replace(/,\s*([}\]])/g, '$1');
+      parsed = JSON.parse(cleaned) as AiOrchestrationPayload;
+    } catch {
+      return null;
+    }
   }
+
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  // 4. Normalize alternate wrapper keys used by LLMs
+  if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+    const alt =
+      (Array.isArray(parsed.proposedSessions) && parsed.proposedSessions.length > 0
+        ? parsed.proposedSessions
+        : null) ??
+      (Array.isArray(parsed.schedule) && parsed.schedule.length > 0
+        ? parsed.schedule
+        : null) ??
+      (Array.isArray(parsed.workouts) && parsed.workouts.length > 0
+        ? parsed.workouts
+        : null) ??
+      (Array.isArray(parsed.plan?.sessions) && parsed.plan.sessions.length > 0
+        ? parsed.plan.sessions
+        : null);
+    if (alt) {
+      parsed.sessions = alt;
+    }
+  }
+
+  return parsed;
 }
 
 const SPEAKER_LABELS: Record<'director' | SportId, string> = {
@@ -213,20 +255,22 @@ function buildOrchestrationPrompt(
   busyBlocks: CalendarBusyBlock[],
 ): { system: string; user: string } {
   const system = `You are the Head-Coach Director of SZTAB, orchestrating a 3-sport weekly training plan across BiegaTak (running), Fieldwork (strength), and CruxLab (climbing).
-You MUST strictly obey EVERY constraint below:
-1. Sport caps: For each included sport, schedule up to maxSessionsPerWeek sessions (aim to meet the user's requested sessions and hours!) and NEVER exceed maxSessionsPerWeek or maxHoursPerWeek. Excluded sports MUST have 0 sessions.
-2. Time slots & Irish Bank Holidays:
+You MUST strictly obey EVERY rule below:
+1. VOLUME IS A TARGET DIRECTION, NOT AN UPPER CAP TO TRIM: For every included sport, schedule EXACTLY maxSessionsPerWeek sessions totaling approximately maxHoursPerWeek hours. Your role as Head-Coach Director is to ARRANGE the schedule across available windows and ADJUST LOAD/INTENSITY (e.g., Zone 2 easy vs threshold, ARC/technique vs max-hang, upper/mobility vs heavy eccentric lower) to avoid physiological interference — NEVER cut the athlete's target sessions or hours.
+2. Excluded sports MUST have 0 sessions.
+3. Time slots & Irish Bank Holidays:
    - On standard Monday–Friday workdays, ONLY use "lunch" (45–60 min max, start 12:30) or "evening" (after 6pm, start >= 18:00) — and only if that slot is open on that day.
    - On weekends (Sat/Sun) AND Irish Bank Holidays (marked anytime=true), use "anytime" (flexible start time, no 60m cap).
-   - Respect each day's maxHours and doubleDayAllowed=${config.doubleDayAllowed}.
-3. Cross-sport physiological guardrails:
+   - Respect doubleDayAllowed=${config.doubleDayAllowed}.
+4. Cross-sport physiological guardrails:
    - >=48h between high-tendon CruxLab sessions.
    - Avoid heavy eccentric lower-body Fieldwork within 36h before a high-intensity or long BiegaTak run.
    - Avoid stacking two high-intensity sessions <16h apart.
    - Avoid Google Calendar busy blocks.
-Return ONLY valid JSON matching this exact schema:
+Keep each rationale to 1 concise sentence and include 3–5 concise negotiation turns.
+Return ONLY valid JSON matching this exact schema (top-level key MUST be "sessions"):
 {
-  "summary": "2 concise sentences summarizing the orchestrated week and key trade-offs",
+  "summary": "2 concise sentences summarizing the orchestrated week and load adjustments",
   "negotiation": [
     { "round": 1, "speaker": "director|biegatak|fieldwork|cruxlab", "stance": "propose|challenge|concede|approve", "message": "concise specific coaching turn" }
   ],
@@ -242,7 +286,7 @@ Return ONLY valid JSON matching this exact schema:
       "category": "threshold|intervals|easy_run|long_run|strength_lower|strength_upper|climbing_antagonist|mobility|max_hang|bouldering|endurance_arc",
       "intensity": "low|moderate|high|max",
       "rpe": 6,
-      "rationale": "Why this workout is placed here",
+      "rationale": "1 concise sentence",
       "exercises": ["optional list for fieldwork"],
       "systemLoad": { "aerobic_cardio": 50, "muscular_eccentric": 25, "tendon_pulley": 10, "cns_metabolic": 30, "totalTss": 60 }
     }
@@ -312,7 +356,7 @@ async function callAiDirector(
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        max_tokens: 2600,
+        max_tokens: 8192,
       };
       // deepseek-chat supports json_object response_format; deepseek-reasoner does not always allow temperature/response_format
       if (!model.includes('reasoner')) {
@@ -326,7 +370,7 @@ async function callAiDirector(
           Authorization: `Bearer ${key}`,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(90_000),
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
@@ -338,16 +382,27 @@ async function callAiDirector(
         };
       }
       const json = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{
+          finish_reason?: string;
+          message?: { content?: string; reasoning_content?: string };
+        }>;
       };
-      const rawText = json.choices?.[0]?.message?.content ?? '';
+      const choice = json.choices?.[0];
+      const rawText = choice?.message?.content ?? '';
       const parsed = extractJsonObject(rawText);
       if (!parsed || !Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+        const finishNote =
+          choice?.finish_reason === 'length'
+            ? 'truncated at max_tokens'
+            : choice?.finish_reason
+              ? `finish_reason=${choice.finish_reason}`
+              : 'no sessions array';
+        const preview = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
         return {
           ok: false,
           modelUsed: model,
           latencyMs: Date.now() - t0,
-          error: 'DeepSeek response did not contain a valid JSON sessions array.',
+          error: `DeepSeek response did not contain a valid JSON sessions array (${finishNote}${preview ? `; preview: "${preview}"` : ''}).`,
         };
       }
       return {
@@ -388,10 +443,10 @@ async function callAiDirector(
             generationConfig: {
               responseMimeType: 'application/json',
               temperature: 0.3,
-              maxOutputTokens: 2600,
+              maxOutputTokens: 8192,
             },
           }),
-          signal: AbortSignal.timeout(45_000),
+          signal: AbortSignal.timeout(90_000),
         },
       );
       if (!res.ok) {
@@ -551,6 +606,23 @@ export async function runDirectorRoundTable(
                 durationMin: placement.durationMin,
                 rationale: `${s.rationale} [Director moved to ${placement.date} to clear ${edge.ruleId}]`,
               }
+            : s,
+        );
+      } else {
+        // Cannot move cleanly -> modulate load/intensity instead of cutting volume
+        trace.push({
+          id: `turn-2-modulate-${edge.id}`,
+          round: 2,
+          speaker: 'director',
+          speakerLabel: 'Head-Coach Director',
+          stance: 'challenge',
+          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Keeping target duration on "${target.title}" and lowering intensity/load to protect recovery.`,
+          affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
+          timestamp: now(),
+        });
+        combined = combined.map((s) =>
+          s.id === target.id
+            ? modulateSessionLoad(s, 0.72, `Cleared ${edge.ruleId} without cutting volume`)
             : s,
         );
       }

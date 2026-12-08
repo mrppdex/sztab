@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { proposeCruxlabSessions } from '../cruxlabAdapter.ts';
-import { runDirectorRoundTable } from '../directorHarness.ts';
+import { extractJsonObject, runDirectorRoundTable } from '../directorHarness.ts';
 import { proposeFieldworkSessions, resolveEffectiveFieldworkSubFocus } from '../fieldworkAdapter.ts';
 import { analyzeCausalEdges } from '../../engine/interference.ts';
 import { createDemoSnapshotState } from '../../integrations/cloudSync.ts';
@@ -229,5 +229,87 @@ describe('domain adapters & director round-table', () => {
     expect(proposal.negotiationTrace.some((t) => t.round === 1)).toBe(true);
     expect(proposal.negotiationTrace.some((t) => t.round === 3 && t.stance === 'approve')).toBe(true);
     expect(proposal.edges.filter((e) => e.severity === 'critical')).toHaveLength(0);
+  });
+
+  it('extracts JSON from <think> blocks, markdown fences, trailing commas, and alternate keys', () => {
+    const raw = `<think>Reasoning about slots...</think>
+\`\`\`json
+{
+  "summary": "Balanced week.",
+  "proposedSessions": [
+    { "sport": "biegatak", "title": "Easy Run", },
+  ],
+}
+\`\`\``;
+    const parsed = extractJsonObject(raw);
+    expect(parsed?.summary).toBe('Balanced week.');
+    expect(parsed?.sessions).toHaveLength(1);
+    expect(parsed?.sessions?.[0]?.title).toBe('Easy Run');
+  });
+
+  it('reports finish_reason truncation diagnostic when DeepSeek hits max_tokens', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const cfg = {
+      ...demo.config,
+      aiProvider: 'deepseek' as const,
+      aiModel: 'deepseek-reasoner',
+    };
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            finish_reason: 'length',
+            message: { content: '{"summary":"partial' },
+          },
+        ],
+      }),
+    });
+    const proposal = await runDirectorRoundTable(
+      cfg,
+      [],
+      [],
+      { deepseek: 'sk-test' },
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(proposal.aiUsed).toBe(false);
+    expect(proposal.aiFallbackReason).toContain('truncated at max_tokens');
+  });
+
+  it('preserves target weekly hours by shifting lunch-capped shortfall onto anytime/evening sessions', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const cfg = {
+      ...demo.config,
+      sportDirectives: {
+        biegatak: {
+          sport: 'biegatak' as const,
+          included: true,
+          priorityTier: 'primary_peak' as const,
+          maxSessionsPerWeek: 3,
+          maxHoursPerWeek: 3.0, // 180m target; 2 weekday lunch runs <=60m -> Sunday anytime absorbs remaining
+        },
+        fieldwork: {
+          sport: 'fieldwork' as const,
+          included: false,
+          priorityTier: 'excluded' as const,
+          maxSessionsPerWeek: 0,
+          maxHoursPerWeek: 0,
+        },
+        cruxlab: {
+          sport: 'cruxlab' as const,
+          included: false,
+          priorityTier: 'excluded' as const,
+          maxSessionsPerWeek: 0,
+          maxHoursPerWeek: 0,
+        },
+      },
+    };
+    const proposal = await runDirectorRoundTable(cfg, [], []);
+    expect(proposal.proposedSessions).toHaveLength(3);
+    const totalMin = proposal.proposedSessions.reduce((sum, s) => sum + s.durationMin, 0);
+    expect(totalMin).toBe(180);
+    for (const s of proposal.proposedSessions) {
+      if (s.slot === 'lunch') expect(s.durationMin).toBeLessThanOrEqual(60);
+    }
   });
 });

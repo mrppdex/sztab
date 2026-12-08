@@ -162,10 +162,10 @@ export function CommandDeck({
             </span>
           </div>
           <h2 className="mt-1 text-xl font-bold tracking-tight text-[var(--text-primary)]">
-            Set Sport Tiers, Caps &amp; Availability — Then Convene the Staff
+            Set Sport Tiers, Target Volume &amp; Availability — Then Convene the Staff
           </h2>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Combined weekly cap:{' '}
+            Target weekly volume:{' '}
             <span className="font-mono-num font-semibold text-[var(--text-primary)]">
               {totalMaxHours.toFixed(1)}h
             </span>{' '}
@@ -173,7 +173,10 @@ export function CommandDeck({
             <span className="font-mono-num font-semibold text-[var(--text-primary)]">
               {SPORT_IDS.filter((id) => config.sportDirectives[id].included).length}
             </span>{' '}
-            active disciplines.
+            active disciplines.{' '}
+            <span className="text-xs text-[var(--text-muted)]">
+              SZTAB arranges your target volume across open windows and tunes intensity/load rather than cutting sessions or hours.
+            </span>
           </p>
         </div>
 
@@ -195,7 +198,7 @@ export function CommandDeck({
             id="sport-directives-heading"
             className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
           >
-            1. Discipline Priority &amp; Volume Caps
+            1. Discipline Priority &amp; Target Volume
           </h3>
         </div>
 
@@ -288,7 +291,7 @@ export function CommandDeck({
                       htmlFor={`sessions-${sport}`}
                       className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
                     >
-                      Max Sessions / wk
+                      Target Sessions / wk
                     </label>
                     <input
                       id={`sessions-${sport}`}
@@ -310,7 +313,7 @@ export function CommandDeck({
                       htmlFor={`hours-${sport}`}
                       className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
                     >
-                      Max Hours / wk
+                      Target Hours / wk
                     </label>
                     <input
                       id={`hours-${sport}`}
@@ -671,11 +674,18 @@ export function CommandDeck({
 
             <input
               type="text"
+              list="sztab-ai-models"
               aria-label="AI Model Identifier"
               value={config.aiModel}
               onChange={(e) => onUpdateConfig({ aiModel: e.target.value })}
               className="w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
             />
+            <datalist id="sztab-ai-models">
+              <option value="deepseek-chat" />
+              <option value="deepseek-reasoner" />
+              <option value="gemini-2.5-flash" />
+              <option value="gemini-2.5-pro" />
+            </datalist>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">

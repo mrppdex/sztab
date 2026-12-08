@@ -378,7 +378,21 @@ export default function App() {
               availability={store.config.availability}
               gcalDiff={gcalDiff}
               gcalSyncing={gcalSyncing}
+              gcalConnected={Boolean(store.gcalAccessToken)}
+              gcalClientIdConfigured={Boolean(store.localApiKeys?.gcalClientId)}
+              gcalLastSyncAt={store.gcalLastSyncAt}
               onMoveSession={(id, date, slot) => store.moveSession(id, date, slot)}
+              onConnectGCal={async () => {
+                setGcalSyncing(true);
+                try {
+                  await store.connectGoogleCalendar();
+                } catch {
+                  // surfaced via store.lastMessage
+                } finally {
+                  setGcalSyncing(false);
+                }
+              }}
+              onDisconnectGCal={() => store.disconnectGoogleCalendar()}
               onReadGCalBusy={async () => {
                 setGcalSyncing(true);
                 try {
@@ -396,6 +410,16 @@ export default function App() {
                 } finally {
                   setGcalSyncing(false);
                 }
+              }}
+              onDownloadIcs={() => {
+                const ics = exportToIcs(store.sessions);
+                const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `sztab-week-${store.config.weekStartIso}.ics`;
+                a.click();
+                URL.revokeObjectURL(url);
               }}
             />
           </div>
