@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createDemoSnapshotState } from '../cloudSync.ts';
+import {
+  createDemoSnapshotState,
+  pullSztabFromCloud,
+  syncSztabToCloud,
+} from '../cloudSync.ts';
 import {
   computeGCalSyncDiff,
   ensureSztabCalendar,
@@ -86,5 +90,86 @@ describe('useSztabStore actions', () => {
     await sztabActions.approveStagedProposal();
     const comp = sztabActions.runWhatIf();
     expect(comp.scenarioId).toBe('run-peak-no-climb');
+  });
+});
+
+describe('Cloud Sync API protocol', () => {
+  it('pushes wrapped state envelope with credentials: same-origin, strips secrets, handles 409, and posts valid coach notes', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    demo.localApiKeys = { deepseek: 'sk-secret-do-not-upload' };
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+
+    let putAttempt = 0;
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url === '/api/sync/state/sztab' && init?.method === 'PUT') {
+        putAttempt += 1;
+        if (putAttempt === 1) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ serverRevision: 3, serverState: null }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, revision: 4 }),
+        };
+      }
+      if (url === '/api/coach/notes' && init?.method === 'POST') {
+        return { ok: true, status: 201, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const status = await syncSztabToCloud(demo, {
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+
+    expect(status.signedIn).toBe(true);
+    expect(status.mode).toBe('cloud');
+    expect(status.error).toBeUndefined();
+
+    const putCalls = calls.filter((c) => c.url === '/api/sync/state/sztab' && c.init?.method === 'PUT');
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls[0].init?.credentials).toBe('same-origin');
+    const firstBody = JSON.parse(String(putCalls[0].init?.body));
+    expect(firstBody.state).toBeDefined();
+    expect(firstBody.state.localApiKeys).toBeUndefined();
+    expect(firstBody.schemaVersion).toBe(1);
+    const secondBody = JSON.parse(String(putCalls[1].init?.body));
+    expect(secondBody.baseRevision).toBe(3);
+
+    const noteCalls = calls.filter((c) => c.url === '/api/coach/notes' && c.init?.method === 'POST');
+    expect(noteCalls).toHaveLength(3);
+    const noteBody = JSON.parse(String(noteCalls[0].init?.body));
+    expect(noteBody.fromApp).toBe('sztab');
+    expect(['biegatak', 'fieldwork', 'cruxlab']).toContain(noteBody.toApp);
+    expect(noteBody.category).toBe('goal_alignment');
+    expect(typeof noteBody.message).toBe('string');
+  });
+
+  it('pulls remote state via cookie session without Bearer header', async () => {
+    const remoteState = createDemoSnapshotState('2026-12-07');
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ revision: 5, state: remoteState }),
+    });
+
+    const res = await pullSztabFromCloud({
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+
+    expect(res.status.signedIn).toBe(true);
+    expect(res.status.mode).toBe('cloud');
+    expect(res.state.sessions).toHaveLength(remoteState.sessions.length);
+    expect(mockFetch).toHaveBeenCalledWith(
+      '/api/sync/state/sztab',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    );
   });
 });

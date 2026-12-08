@@ -1,4 +1,10 @@
-import { getUser, refreshSession } from '@netlify/identity';
+import {
+  getUser,
+  handleAuthCallback,
+  login,
+  logout,
+  onAuthChange,
+} from '@netlify/identity';
 import { addDaysIso } from '../engine/loadForecast.ts';
 import type {
   CloudSyncStatus,
@@ -9,6 +15,8 @@ import type {
 } from '../types/sztab.ts';
 
 export const SZTAB_STORAGE_KEY = 'sztab_state_v1';
+export const SZTAB_REV_KEY = 'paweldos.syncRevision.sztab';
+export const DEVICE_ID_KEY = 'paweldos.deviceId';
 export const BIEGATAK_MIRROR_KEY = 'biegatak_orchestrated_plan_v1';
 export const FIELDWORK_MIRROR_KEY = 'fieldwork_orchestrated_schedule_v1';
 export const CRUXLAB_MIRROR_KEY = 'cruxlab_orchestrated_plan_v1';
@@ -130,7 +138,7 @@ export function createDemoSnapshotState(weekStartIso = getMondayIso()): SztabPer
       },
       rationale: 'Monday evening movement maintenance spaced cleanly before Tuesday threshold.',
       priorityTier: 'maintenance',
-      deepLink: '../climbing_app/dist/index.html',
+      deepLink: '../cruxlab/dist/index.html',
       syncStatus: 'synced',
     },
     {
@@ -364,29 +372,160 @@ export function writeCrossAppLocalMirrors(
   }
 }
 
-export async function getIdentityToken(): Promise<{
-  token: string | null;
-  email?: string;
-}> {
-  if (typeof window === 'undefined') return { token: null };
+function readSyncRevision(): number {
+  if (typeof window === 'undefined' || !window.localStorage) return 0;
   try {
-    const user = await getUser();
-    if (!user) return { token: null };
-    const token = await refreshSession().catch(() => null);
-    return { token, email: user.email };
+    return Math.max(0, Math.floor(Number(window.localStorage.getItem(SZTAB_REV_KEY) || 0) || 0));
   } catch {
-    return { token: null };
+    return 0;
+  }
+}
+
+function writeSyncRevision(rev: number): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(SZTAB_REV_KEY, String(Math.max(0, Math.floor(rev))));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getDeviceId(): string {
+  if (typeof window === 'undefined' || !window.localStorage) return 'sztab-ssr';
+  try {
+    const existing = window.localStorage.getItem(DEVICE_ID_KEY);
+    if (existing) return existing;
+    const next = crypto.randomUUID?.() || `sz_${Date.now().toString(36)}`;
+    window.localStorage.setItem(DEVICE_ID_KEY, next);
+    return next;
+  } catch {
+    return `sz_${Date.now().toString(36)}`;
+  }
+}
+
+export function stripSecretsForCloudUpload(state: SztabPersistedState): SztabPersistedState {
+  const { localApiKeys: _omit, ...rest } = state;
+  return rest;
+}
+
+export function mergeSztabStates(
+  local: SztabPersistedState,
+  remote: SztabPersistedState | null | undefined,
+): SztabPersistedState {
+  if (!remote || !remote.config || !Array.isArray(remote.sessions)) {
+    return local;
+  }
+  const localTs = Date.parse(local.lastApprovedAt || '') || 0;
+  const remoteTs = Date.parse(remote.lastApprovedAt || '') || 0;
+  const primary = remoteTs > localTs ? remote : local;
+  return {
+    ...primary,
+    localApiKeys: local.localApiKeys,
+  };
+}
+
+export interface CloudIdentityUser {
+  id: string;
+  email?: string;
+}
+
+export interface CloudSyncDeps {
+  fetchImpl?: typeof fetch;
+  getUserFn?: () => Promise<CloudIdentityUser | null>;
+}
+
+export async function getCloudIdentityUser(
+  deps: CloudSyncDeps = {},
+): Promise<CloudIdentityUser | null> {
+  if (typeof window === 'undefined' && !deps.getUserFn) return null;
+  try {
+    const fn = deps.getUserFn ?? (() => getUser());
+    const user = await fn();
+    return user && user.id ? { id: user.id, email: user.email } : null;
+  } catch {
+    return null;
+  }
+}
+
+let authListenerBound = false;
+
+export async function initCloudIdentity(
+  onUserChange: (user: CloudIdentityUser | null) => void,
+): Promise<CloudIdentityUser | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    await handleAuthCallback().catch(() => null);
+  } catch {
+    // Ignore callback errors
+  }
+  if (!authListenerBound) {
+    authListenerBound = true;
+    try {
+      onAuthChange((_event, nextUser) => {
+        onUserChange(
+          nextUser && nextUser.id
+            ? { id: nextUser.id, email: nextUser.email }
+            : null,
+        );
+      });
+    } catch {
+      // Ignore if Identity unavailable locally
+    }
+  }
+  return getCloudIdentityUser();
+}
+
+export async function signInCloudWithEmail(
+  email: string,
+  password: string,
+): Promise<CloudIdentityUser> {
+  const user = await login(email.trim(), password);
+  if (!user || !user.id) {
+    throw new Error('Sign-in failed. Check your email and password.');
+  }
+  return { id: user.id, email: user.email };
+}
+
+export async function signOutCloudSession(): Promise<void> {
+  await logout();
+}
+
+export async function hydrateCloudSecrets(
+  deps: CloudSyncDeps = {},
+): Promise<SztabPersistedState['localApiKeys'] | null> {
+  const user = await getCloudIdentityUser(deps);
+  if (!user) return null;
+  const fetchFn = deps.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn('/api/sync/secrets?mode=decrypt', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { secrets?: Record<string, string> };
+    const secrets = data?.secrets;
+    if (!secrets || typeof secrets !== 'object') return null;
+    const mapped: NonNullable<SztabPersistedState['localApiKeys']> = {};
+    if (secrets.deepseek_api_key) mapped.deepseek = secrets.deepseek_api_key;
+    if (secrets.gemini_api_key) mapped.gemini = secrets.gemini_api_key;
+    if (secrets.google_calendar_client_id) mapped.gcalClientId = secrets.google_calendar_client_id;
+    if (secrets.intervals_api_key) mapped.intervalsApiKey = secrets.intervals_api_key;
+    return Object.keys(mapped).length > 0 ? mapped : null;
+  } catch {
+    return null;
   }
 }
 
 export async function syncSztabToCloud(
   state: SztabPersistedState,
+  deps: CloudSyncDeps = {},
 ): Promise<CloudSyncStatus> {
   saveLocalSztabState(state);
   writeCrossAppLocalMirrors(state);
 
-  const { token, email } = await getIdentityToken();
-  if (!token) {
+  const user = await getCloudIdentityUser(deps);
+  if (!user) {
     return {
       signedIn: false,
       mode: 'demo_snapshot',
@@ -394,93 +533,176 @@ export async function syncSztabToCloud(
     };
   }
 
-  try {
-    const res = await fetch('/api/sync/state/sztab', {
+  const fetchFn = deps.fetchImpl ?? fetch;
+  const uploadPayload = (stateToUpload: SztabPersistedState, baseRevision: number) =>
+    fetchFn('/api/sync/state/sztab', {
       method: 'PUT',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify(state),
+      body: JSON.stringify({
+        baseRevision,
+        schemaVersion: 1,
+        deviceId: getDeviceId(),
+        clientUpdatedAt: new Date().toISOString(),
+        state: stripSecretsForCloudUpload(stateToUpload),
+      }),
     });
+
+  try {
+    let rev = readSyncRevision();
+    let res = await uploadPayload(state, rev);
+
+    if (res.status === 409) {
+      const conflict = (await res.json().catch(() => null)) as {
+        serverRevision?: number;
+        serverState?: SztabPersistedState;
+      } | null;
+      const serverRev = Number(conflict?.serverRevision ?? rev);
+      writeSyncRevision(serverRev);
+      const merged = mergeSztabStates(state, conflict?.serverState);
+      res = await uploadPayload(merged, serverRev);
+    }
+
     if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
       return {
         signedIn: true,
-        userEmail: email,
+        userEmail: user.email,
         mode: 'cloud',
-        error: `Cloud sync returned ${res.status}`,
+        error: errBody?.error || `Cloud sync returned HTTP ${res.status}`,
       };
     }
 
-    // Best-effort coach notes push for cross-app visibility
-    await fetch('/api/coach/notes', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        source: 'sztab',
-        weekStartIso: state.config.weekStartIso,
-        sessionCount: state.sessions.length,
-        updatedAt: new Date().toISOString(),
+    const okData = (await res.json().catch(() => null)) as { revision?: number } | null;
+    if (typeof okData?.revision === 'number') {
+      writeSyncRevision(okData.revision);
+    }
+
+    // Best-effort cross-app goal alignment notes for each included sport
+    const targetApps = (['biegatak', 'fieldwork', 'cruxlab'] as const).filter(
+      (sport) => state.config.sportDirectives[sport]?.included,
+    );
+    await Promise.all(
+      targetApps.map((toApp) => {
+        const sportSessions = state.sessions.filter((s) => s.sport === toApp);
+        const tier = state.config.sportDirectives[toApp].priorityTier;
+        return fetchFn('/api/coach/notes', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fromApp: 'sztab',
+            toApp,
+            category: 'goal_alignment',
+            priority: tier === 'primary_peak' ? 'high' : 'medium',
+            message: `SZTAB updated week ${state.config.weekStartIso}: ${sportSessions.length} session(s) scheduled (${tier.replace('_', ' ')}).`,
+            context: {
+              weekStartIso: state.config.weekStartIso,
+              sessionCount: sportSessions.length,
+              priorityTier: tier,
+            },
+            dedupeKey: `sztab-plan-${state.config.weekStartIso}-${toApp}`,
+            ttlHours: 168,
+          }),
+        }).catch(() => {});
       }),
-    }).catch(() => {});
+    );
 
     return {
       signedIn: true,
-      userEmail: email,
+      userEmail: user.email,
       mode: 'cloud',
       lastSyncedAt: new Date().toISOString(),
     };
   } catch (err) {
     return {
       signedIn: true,
-      userEmail: email,
+      userEmail: user.email,
       mode: 'demo_snapshot',
       error: err instanceof Error ? err.message : 'Network error',
     };
   }
 }
 
-export async function pullSztabFromCloud(): Promise<{
+export async function pullSztabFromCloud(
+  deps: CloudSyncDeps = {},
+): Promise<{
   state: SztabPersistedState;
   status: CloudSyncStatus;
 }> {
   const local = loadLocalSztabState();
-  const { token, email } = await getIdentityToken();
-  if (!token) {
+  const user = await getCloudIdentityUser(deps);
+  if (!user) {
     return {
       state: local,
       status: { signedIn: false, mode: 'demo_snapshot' },
     };
   }
 
+  const fetchFn = deps.fetchImpl ?? fetch;
   try {
-    const res = await fetch('/api/sync/state/sztab', {
-      headers: { Authorization: `Bearer ${token}` },
+    const res = await fetchFn('/api/sync/state/sztab', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
     });
     if (res.ok) {
-      const remote = (await res.json()) as { state?: SztabPersistedState };
+      const remote = (await res.json().catch(() => null)) as {
+        revision?: number;
+        state?: SztabPersistedState | null;
+      } | null;
+      if (typeof remote?.revision === 'number') {
+        writeSyncRevision(remote.revision);
+      }
       if (remote?.state && Array.isArray(remote.state.sessions)) {
-        saveLocalSztabState(remote.state);
+        const merged: SztabPersistedState = {
+          ...remote.state,
+          localApiKeys: local.localApiKeys,
+        };
+        saveLocalSztabState(merged);
+        writeCrossAppLocalMirrors(merged);
         return {
-          state: remote.state,
+          state: merged,
           status: {
             signedIn: true,
-            userEmail: email,
+            userEmail: user.email,
             mode: 'cloud',
             lastSyncedAt: new Date().toISOString(),
           },
         };
       }
+      // Signed in, but no remote sztab state saved yet -> keep local & mark cloud ready
+      return {
+        state: local,
+        status: {
+          signedIn: true,
+          userEmail: user.email,
+          mode: 'cloud',
+        },
+      };
     }
-  } catch {
-    // Fallback to local
-  }
 
-  return {
-    state: local,
-    status: { signedIn: true, userEmail: email, mode: 'demo_snapshot' },
-  };
+    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+    return {
+      state: local,
+      status: {
+        signedIn: true,
+        userEmail: user.email,
+        mode: 'cloud',
+        error: errBody?.error || `Cloud pull returned HTTP ${res.status}`,
+      },
+    };
+  } catch (err) {
+    return {
+      state: local,
+      status: {
+        signedIn: true,
+        userEmail: user.email,
+        mode: 'demo_snapshot',
+        error: err instanceof Error ? err.message : 'Network error',
+      },
+    };
+  }
 }

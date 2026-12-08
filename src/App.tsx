@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,9 +8,11 @@ import {
   CloudOff,
   FileBarChart2,
   Home,
+  LogOut,
   RotateCcw,
   Shield,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { AgentRoundTable } from './components/AgentRoundTable';
 import { CommandDeck } from './components/CommandDeck';
@@ -27,7 +29,7 @@ import {
   exportToMarkdown,
 } from './engine/exporters';
 import { DEFAULT_WHAT_IF_SCENARIOS } from './engine/whatIf';
-import { useSztabStore } from './store/useSztabStore';
+import { sztabActions, useSztabStore } from './store/useSztabStore';
 import type { GCalSyncDiff, OrchestrationConfig, WhatIfScenario } from './types/sztab';
 
 type TabId = 'command' | 'calendar' | 'roundtable' | 'telemetry' | 'reports';
@@ -47,6 +49,27 @@ export default function App() {
     DEFAULT_WHAT_IF_SCENARIOS[0].id,
   );
   const [gcalSyncing, setGcalSyncing] = useState(false);
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const authDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // Hydrate existing PAWEL-DOS / Netlify Identity session on startup
+  useEffect(() => {
+    void sztabActions.initCloudSync();
+  }, []);
+
+  useEffect(() => {
+    const dlg = authDialogRef.current;
+    if (!dlg) return;
+    if (authDialogOpen && !dlg.open) {
+      dlg.showModal();
+    } else if (!authDialogOpen && dlg.open) {
+      dlg.close();
+    }
+  }, [authDialogOpen]);
 
   // Ensure initial What-If comparison is populated
   useEffect(() => {
@@ -190,12 +213,25 @@ export default function App() {
             {/* Cloud Sync Status */}
             <button
               type="button"
-              onClick={() => store.syncCloudNow()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+              onClick={() => {
+                if (store.cloudStatus.signedIn) {
+                  void store.syncCloudNow();
+                } else {
+                  setAuthError(null);
+                  setAuthDialogOpen(true);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+                store.cloudStatus.error
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+              }`}
               title={
-                store.cloudStatus.signedIn
-                  ? `Signed in as ${store.cloudStatus.userEmail}`
-                  : 'Demo / Local Snapshot mode — click to mirror & sync'
+                store.cloudStatus.error
+                  ? `Cloud sync error: ${store.cloudStatus.error}`
+                  : store.cloudStatus.signedIn
+                    ? `Signed in as ${store.cloudStatus.userEmail || 'cloud user'} — click to sync now`
+                    : 'Not signed in — click to sign in to PAWEL-DOS Cloud Sync'
               }
             >
               {store.cloudStatus.signedIn ? (
@@ -204,9 +240,23 @@ export default function App() {
                 <CloudOff className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
               )}
               <span className="hidden sm:inline">
-                {store.cloudStatus.signedIn ? 'Cloud Synced' : 'Demo Snapshot'}
+                {store.cloudStatus.error
+                  ? 'Sync Error'
+                  : store.cloudStatus.signedIn
+                    ? 'Cloud Synced'
+                    : 'Sign In / Sync'}
               </span>
             </button>
+            {store.cloudStatus.signedIn && (
+              <button
+                type="button"
+                onClick={() => void store.signOutCloud()}
+                title={`Sign out (${store.cloudStatus.userEmail || 'cloud'})`}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -403,6 +453,98 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <dialog
+        ref={authDialogRef}
+        onCancel={() => setAuthDialogOpen(false)}
+        aria-labelledby="sztab-auth-title"
+        className="m-auto w-full max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-[var(--text-primary)] shadow-2xl backdrop:bg-slate-950/60"
+      >
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h2 id="sztab-auth-title" className="font-display text-base font-bold">
+            PAWEL-DOS Cloud Sync
+          </h2>
+          <button
+            type="button"
+            onClick={() => setAuthDialogOpen(false)}
+            aria-label="Close sign-in dialog"
+            className="rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+        <p className="text-xs text-[var(--text-secondary)] mb-4">
+          Sign in with your PAWEL-DOS / Netlify Identity account to sync SZTAB plans, coach notes,
+          and encrypted API keys across BiegaTak, Fieldwork, and CruxLab.
+        </p>
+        <form
+          className="space-y-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setAuthSubmitting(true);
+            setAuthError(null);
+            try {
+              await store.signInCloud(authEmail, authPassword);
+              setAuthPassword('');
+              setAuthDialogOpen(false);
+            } catch (err) {
+              setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+            } finally {
+              setAuthSubmitting(false);
+            }
+          }}
+        >
+          <div>
+            <label htmlFor="sztab-email" className="block text-xs font-medium mb-1">
+              Email
+            </label>
+            <input
+              id="sztab-email"
+              type="email"
+              required
+              autoComplete="email"
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)]"
+            />
+          </div>
+          <div>
+            <label htmlFor="sztab-password" className="block text-xs font-medium mb-1">
+              Password
+            </label>
+            <input
+              id="sztab-password"
+              type="password"
+              required
+              autoComplete="current-password"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)]"
+            />
+          </div>
+          {authError && (
+            <p role="alert" className="text-xs text-rose-500">
+              {authError}
+            </p>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setAuthDialogOpen(false)}
+              className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="rounded-lg bg-slate-900 dark:bg-sky-400 px-3.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 disabled:opacity-50"
+            >
+              {authSubmitting ? 'Signing in…' : 'Sign In & Sync'}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 }

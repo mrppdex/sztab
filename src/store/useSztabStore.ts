@@ -8,9 +8,13 @@ import { generateComplianceAuditReport } from '../engine/reporting.ts';
 import { compareWhatIfScenario, DEFAULT_WHAT_IF_SCENARIOS } from '../engine/whatIf.ts';
 import {
   createDemoSnapshotState,
+  hydrateCloudSecrets,
+  initCloudIdentity,
   loadLocalSztabState,
   pullSztabFromCloud,
   saveLocalSztabState,
+  signInCloudWithEmail,
+  signOutCloudSession,
   syncSztabToCloud,
   writeCrossAppLocalMirrors,
 } from '../integrations/cloudSync.ts';
@@ -395,19 +399,71 @@ export const sztabActions = {
     return comparison;
   },
 
+  async initCloudSync() {
+    const user = await initCloudIdentity((nextUser) => {
+      if (!nextUser) {
+        emit(undefined, {
+          cloudStatus: { signedIn: false, mode: 'demo_snapshot' },
+        });
+      } else {
+        void sztabActions.pullCloudNow();
+      }
+    });
+    if (user) {
+      await sztabActions.pullCloudNow();
+      const secrets = await hydrateCloudSecrets();
+      if (secrets) {
+        emit({
+          ...persistedState,
+          localApiKeys: { ...(persistedState.localApiKeys ?? {}), ...secrets },
+        });
+      }
+    }
+  },
+
+  async signInCloud(email: string, password: string) {
+    const user = await signInCloudWithEmail(email, password);
+    emit(undefined, {
+      cloudStatus: { signedIn: true, userEmail: user.email, mode: 'cloud' },
+      lastMessage: `Signed in as ${user.email || 'cloud user'}. Syncing…`,
+    });
+    await sztabActions.pullCloudNow();
+    const secrets = await hydrateCloudSecrets();
+    if (secrets) {
+      emit({
+        ...persistedState,
+        localApiKeys: { ...(persistedState.localApiKeys ?? {}), ...secrets },
+      });
+    }
+    await sztabActions.syncCloudNow();
+  },
+
+  async signOutCloud() {
+    await signOutCloudSession();
+    emit(undefined, {
+      cloudStatus: { signedIn: false, mode: 'demo_snapshot' },
+      lastMessage: 'Signed out of cloud sync (local/demo mode).',
+    });
+  },
+
   async syncCloudNow() {
     const cloudStatus = await syncSztabToCloud(persistedState);
     emit(undefined, {
       cloudStatus,
-      lastMessage: cloudStatus.signedIn
-        ? 'Synced SZTAB state to cloud.'
-        : 'Saved locally & mirrored to BiegaTak/Fieldwork/CruxLab (demo/offline mode).',
+      lastMessage: cloudStatus.error
+        ? `Cloud sync error: ${cloudStatus.error}`
+        : cloudStatus.signedIn
+          ? `Synced SZTAB state to cloud (${cloudStatus.userEmail || 'signed in'}).`
+          : 'Not signed in — saved locally & mirrored to BiegaTak/Fieldwork/CruxLab.',
     });
   },
 
   async pullCloudNow() {
     const { state, status } = await pullSztabFromCloud();
-    emit(state, { cloudStatus: status });
+    emit(state, {
+      cloudStatus: status,
+      ...(status.error ? { lastMessage: `Cloud pull error: ${status.error}` } : {}),
+    });
   },
 
   setGCalToken(gcalAccessToken: string | null) {
