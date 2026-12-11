@@ -1258,6 +1258,11 @@ export function UnifiedCalendar({
                                     {session.targetPace || session.targetHrZone}
                                   </span>
                                 ) : null}
+                                {session.sport === 'fieldwork' && session.fieldworkEquipmentLabel ? (
+                                  <span className="rounded bg-emerald-500/12 px-1 py-0.5 text-emerald-700 dark:text-emerald-300 truncate max-w-[120px]">
+                                    {session.fieldworkEquipmentLabel}
+                                  </span>
+                                ) : null}
                                 {session.sport !== 'biegatak' && session.exercises && session.exercises.length > 0 ? (
                                   <span className="truncate text-[var(--text-muted)]">
                                     {session.exercises.length} {session.sport === 'cruxlab' ? 'drills' : 'ex'}

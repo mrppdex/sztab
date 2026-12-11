@@ -7,9 +7,11 @@ import {
 import { proposeCruxlabSessions } from '../cruxlabAdapter.ts';
 import {
   allocateSlotDirectives,
+  callDirectorPass1Ai,
   extractJsonObject,
   runDirectorRoundTable,
 } from '../directorHarness.ts';
+import { parseCalendarConstraints } from '../../engine/calendarConstraints.ts';
 import {
   filterToFieldworkLibrary,
   loadFieldworkExerciseLibrary,
@@ -196,7 +198,9 @@ describe('domain adapters & director round-table', () => {
     );
 
     expect(specialistPayloads.length).toBeGreaterThan(0);
-    expect(specialistPayloads[0].messages[1].content).toContain('assignedSlots');
+    expect(
+      specialistPayloads.some((p) => String(p.messages?.[1]?.content || '').includes('assignedSlots')),
+    ).toBe(true);
     expect(specialistPayloads[0].messages[1].content).toContain('Keep Wednesday off for travel');
     expect(proposal.aiUsed).toBe(true);
     expect(proposal.proposedSessions.some((s) => s.sport === 'cruxlab')).toBe(false);
@@ -565,5 +569,176 @@ describe('domain adapters & director round-table', () => {
     );
 
     expect(proposal.extractedMemories?.some((m) => m.fact.includes('long runs on Sunday morning'))).toBe(true);
+  });
+
+  it('preserves Fieldwork gearMode, equipmentIds, equipmentLabel, climbFocus, and blocks from slot directives', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      'fieldwork.adaptive.v2',
+      JSON.stringify({
+        version: 2,
+        profile: { equipment: ['bm2000', 'rings', 'band', 'kettlebell'] },
+      }),
+    );
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+    try {
+      const fwRes = await proposeFieldworkSessions(
+        demo.config,
+        [],
+        [],
+        undefined,
+        fetch,
+        [
+          {
+            id: 'slot-fb',
+            trackId: 'fingerboard',
+            sport: 'fieldwork',
+            rank: 1,
+            date: '2026-12-07',
+            slot: 'evening',
+            startTime: '18:30',
+            durationMin: 45,
+            priorityTier: 'primary_peak',
+            fieldworkPlanId: 'climb',
+            fieldworkClimbFocus: 'fingers',
+            rationale: 'Fingerboard slot',
+          },
+          {
+            id: 'slot-hands',
+            trackId: 'handstands',
+            sport: 'fieldwork',
+            rank: 2,
+            date: '2026-12-09',
+            slot: 'lunch',
+            startTime: '12:30',
+            durationMin: 35,
+            priorityTier: 'maintenance',
+            fieldworkPlanId: 'hands',
+            capLowerEccentric: true,
+            rationale: 'Handstands slot',
+          },
+        ],
+      );
+      expect(fwRes.sessions).toHaveLength(2);
+      const fb = fwRes.sessions.find((s) => s.trackId === 'fingerboard')!;
+      expect(fb.fieldworkPlanId).toBe('climb');
+      expect(fb.fieldworkClimbFocus).toBe('fingers');
+      expect(fb.fieldworkEquipmentLabel).toBeTruthy();
+      expect(fb.fieldworkGearMode).toBeDefined();
+      const hands = fwRes.sessions.find((s) => s.trackId === 'handstands')!;
+      expect(hands.fieldworkGearMode).toBe('bodyweight');
+      expect(hands.fieldworkEquipmentLabel).toBe('Bodyweight only');
+    } finally {
+      delete (globalThis as any).window;
+    }
+  });
+
+  it('honors schedule/rest-day memories, direct instructions, revisions, and Pass-1 AI scheduling', async () => {
+    const demo = createDemoSnapshotState('2026-12-07'); // Mon Dec 7 .. Sun Dec 13
+
+    // 1. Memories + direct instructions ("only 2 runs", "bodyweight only", "fingerboard on Mon and Thu evening")
+    const cfg = {
+      ...demo.config,
+      directorPrompt: 'Only 2 runs this week. Bodyweight only. Fingerboard on Mon and Thu evening.',
+    };
+    const proposal = await runDirectorRoundTable(cfg, [], [], {}, fetch, {
+      directorMemories: [
+        {
+          id: 'mem-rest',
+          source: 'athlete',
+          category: 'schedule',
+          fact: 'Keep Wednesday off for travel',
+          pinned: true,
+          createdAt: '2026-12-07T08:00:00.000Z',
+          updatedAt: '2026-12-07T08:00:00.000Z',
+        },
+      ],
+    });
+
+    // Wednesday 2026-12-09 must have 0 sessions
+    expect(proposal.proposedSessions.some((s) => s.date === '2026-12-09')).toBe(false);
+    // Only 2 runs
+    expect(proposal.proposedSessions.filter((s) => s.sport === 'biegatak')).toHaveLength(2);
+    // Fingerboard pinned on Mon (2026-12-07) and Thu (2026-12-10) evening with Bodyweight only
+    const fbMon = proposal.proposedSessions.find(
+      (s) => s.sport === 'fieldwork' && s.date === '2026-12-07',
+    );
+    const fbThu = proposal.proposedSessions.find(
+      (s) => s.sport === 'fieldwork' && s.date === '2026-12-10',
+    );
+    expect(fbMon?.lockedByInstruction).toBe(true);
+    expect(fbMon?.slot).toBe('evening');
+    expect(fbMon?.fieldworkEquipmentLabel).toBe('Bodyweight only');
+    expect(fbThu?.lockedByInstruction).toBe(true);
+    expect(fbThu?.slot).toBe('evening');
+    expect(proposal.appliedMemoriesAndRules?.length).toBeGreaterThan(0);
+
+    // 2. Revision feedback ("move Tuesday's run to Wednesday") overrides Tier-3 Wednesday block
+    const revised = await runDirectorRoundTable(cfg, [], [], {}, fetch, {
+      previousProposedSessions: proposal.proposedSessions,
+      revisionFeedback: "Move Tuesday's run to Wednesday",
+      directorMemories: [
+        {
+          id: 'mem-rest',
+          source: 'athlete',
+          category: 'schedule',
+          fact: 'Keep Wednesday off for travel',
+          pinned: true,
+          createdAt: '2026-12-07T08:00:00.000Z',
+          updatedAt: '2026-12-07T08:00:00.000Z',
+        },
+      ],
+    });
+    const wedRun = revised.proposedSessions.find(
+      (s) => s.sport === 'biegatak' && s.date === '2026-12-09',
+    );
+    expect(wedRun).toBeDefined();
+    expect(wedRun?.lockedByInstruction).toBe(true);
+
+    // 3. callDirectorPass1Ai with Gemini
+    const parsed = parseCalendarConstraints({ config: cfg });
+    const mockGeminiFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    summary: 'AI Pass-1 scheduled 2 runs.',
+                    appliedRules: [{ source: 'instruction', label: 'Only 2 runs' }],
+                    slotDirectives: [
+                      { trackId: 'running', sport: 'biegatak', date: '2026-12-08', slot: 'lunch', durationMin: 45, intensityHint: 'low', rationale: 'Easy Tuesday' },
+                      { trackId: 'running', sport: 'biegatak', date: '2026-12-13', slot: 'anytime', durationMin: 70, sessionCategoryHint: 'long_run', rationale: 'Sunday long' },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    const geminiCfg = { ...cfg, aiProvider: 'gemini' as const, aiModel: 'gemini-2.5-flash' };
+    const pass1Ai = await callDirectorPass1Ai(
+      geminiCfg,
+      [],
+      [],
+      parsed,
+      { gemini: 'AIza-test' },
+      mockGeminiFetch as unknown as typeof fetch,
+    );
+    expect(pass1Ai.ok).toBe(true);
+    expect(pass1Ai.slotDirectives).toHaveLength(2);
+    expect(pass1Ai.modelUsed).toBe('gemini-2.5-flash');
   });
 });

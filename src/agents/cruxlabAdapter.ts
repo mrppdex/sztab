@@ -7,6 +7,7 @@ import {
 } from '../engine/slotScheduler.ts';
 import type {
   CalendarBusyBlock,
+  DirectorMemoryItem,
   OrchestrationConfig,
   SlotDirective,
   SztabSession,
@@ -157,6 +158,7 @@ export async function proposeCruxlabSessions(
   fetchImpl: typeof fetch = fetch,
   slotDirectives?: SlotDirective[],
   peerFingerDates: string[] = [],
+  directorMemories: DirectorMemoryItem[] = [],
 ): Promise<{ sessions: SztabSession[]; note: string; harnessUsed?: string }> {
   const dir = config.sportDirectives.cruxlab;
   const hasSlotDirectives = Array.isArray(slotDirectives);
@@ -176,6 +178,26 @@ export async function proposeCruxlabSessions(
   }
 
   const loaded = await loadCruxlabStateAndMemory(fetchImpl);
+  if (directorMemories.length > 0) {
+    const seen = new Set(loaded.memories.map((m) => m.fact.trim().toLowerCase()));
+    const extraMems: Array<{ id?: string; category: string; fact: string }> = [];
+    for (const dm of directorMemories) {
+      const f = dm.fact?.trim();
+      if (!f || seen.has(f.toLowerCase())) continue;
+      seen.add(f.toLowerCase());
+      loaded.memories.push({ category: dm.category, fact: f });
+      extraMems.push({ id: dm.id, category: dm.category, fact: f });
+    }
+    if (loaded.state && extraMems.length > 0) {
+      loaded.state = {
+        ...loaded.state,
+        coachMemories: [
+          ...(Array.isArray(loaded.state.coachMemories) ? loaded.state.coachMemories : []),
+          ...extraMems,
+        ],
+      };
+    }
+  }
   const derivedFingerDates =
     peerFingerDates.length > 0
       ? peerFingerDates
@@ -276,6 +298,7 @@ export async function proposeCruxlabSessions(
               ? `Shifted to open-hand/technical ARC due to Fieldwork fingerboard within 48h.`
               : String(cs.safetyNotes?.[0] || assigned?.rationale || 'CruxLab calibrated climbing session.'),
             priorityTier: assigned?.priorityTier ?? dir.priorityTier,
+            ...(assigned?.lockedByInstruction ? { lockedByInstruction: true } : {}),
             deepLink: '/cruxlab/dist/index.html',
             ...(exercises.length > 0 ? { exercises } : {}),
             syncStatus: 'staged',
@@ -296,18 +319,26 @@ export async function proposeCruxlabSessions(
   if (hasSlotDirectives && slotDirectives!.length > 0) {
     const sessions: SztabSession[] = slotDirectives!.map((sd, idx) => {
       const nearFinger = isWithin48hOfFingerboard(sd.date, derivedFingerDates);
-      const isHighTier = !nearFinger && (sd.priorityTier === 'primary_peak' || (sd.priorityTier === 'secondary_build' && idx === 0));
+      const isHighTier =
+        !nearFinger &&
+        (sd.intensityHint === 'high' ||
+          (!sd.intensityHint &&
+            (sd.priorityTier === 'primary_peak' || (sd.priorityTier === 'secondary_build' && idx === 0))));
       const category = nearFinger
         ? 'endurance_arc'
-        : isHighTier
-          ? 'bouldering'
-          : 'endurance_arc';
+        : sd.sessionCategoryHint
+          ? sd.sessionCategoryHint
+          : isHighTier
+            ? 'bouldering'
+            : 'endurance_arc';
       const title = nearFinger
         ? 'Technical Slab & Open-Hand ARC (48h Finger Guard)'
-        : isHighTier
+        : category === 'bouldering'
           ? 'Project Bouldering & Power Endurance'
           : 'Aerobic ARC & Movement Flow';
-      const intensity: SztabSession['intensity'] = nearFinger ? 'low' : isHighTier ? 'high' : 'low';
+      const intensity: SztabSession['intensity'] = nearFinger
+        ? 'low'
+        : sd.intensityHint ?? (isHighTier ? 'high' : 'low');
       const tendon = nearFinger ? 20 : isHighTier ? 44 : 24;
       const tss = Math.max(30, Math.round(sd.durationMin * (intensity === 'high' ? 0.92 : 0.68)));
       const exercises = nearFinger
@@ -354,6 +385,7 @@ export async function proposeCruxlabSessions(
           ? `Shifted to open-hand/technical ARC because a Fieldwork fingerboard session is within 48h.`
           : sd.rationale,
         priorityTier: sd.priorityTier,
+        ...(sd.lockedByInstruction ? { lockedByInstruction: true } : {}),
         deepLink: '/cruxlab/dist/index.html',
         exercises,
         syncStatus: 'staged',

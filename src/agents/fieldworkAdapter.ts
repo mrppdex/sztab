@@ -7,6 +7,7 @@ import {
 } from '../engine/slotScheduler.ts';
 import type {
   CalendarBusyBlock,
+  DirectorMemoryItem,
   FieldworkSubFocus,
   OrchestrationConfig,
   SlotDirective,
@@ -296,6 +297,17 @@ export async function loadFieldworkStateAndMemory(
     }
   }
 
+  const rawEquip = Array.isArray(adaptive?.profile?.equipment)
+    ? adaptive.profile.equipment
+    : Array.isArray(setup?.sessionEquipment)
+      ? setup.sessionEquipment
+      : Array.isArray(equipmentIds)
+        ? equipmentIds
+        : [];
+  const resolvedEquipmentIds = Array.from(
+    new Set(rawEquip.map((e: unknown) => String(e || '').trim()).filter(Boolean)),
+  );
+
   const historyList = Array.isArray(coachHistory) ? coachHistory : [];
   const loggedSessions = Array.isArray(adaptive?.sessions) ? adaptive.sessions : [];
   const sharedMems = readLocalJson('paweldos.sharedMemories.v1');
@@ -311,12 +323,94 @@ export async function loadFieldworkStateAndMemory(
       ...(checkIn ? { checkIn } : {}),
       ...(setup ? { setup } : {}),
       ...(gearMode ? { gearMode } : {}),
-      ...(Array.isArray(equipmentIds) ? { equipmentIds } : {}),
+      ...(resolvedEquipmentIds.length > 0 ? { equipmentIds: resolvedEquipmentIds } : {}),
       coachMemories,
       coachHistory: historyList,
     },
     peerContext,
     memoryCount,
+  };
+}
+
+export function recommendFallbackEquipment(opts: {
+  availableEquipment: string[];
+  planId: string;
+  climbFocus?: 'full' | 'fingers';
+  intensity: SztabSession['intensity'];
+  capLowerEccentric?: boolean;
+  suppressFingerboard?: boolean;
+}): {
+  gearMode: 'bodyweight' | 'equipment';
+  equipmentIds: string[];
+  equipmentLabel: string;
+  equipmentRationale: string;
+} {
+  const owned = new Set(opts.availableEquipment.map((e) => e.toLowerCase()));
+  if (owned.size === 0 || opts.planId === 'hands' || opts.capLowerEccentric || opts.intensity === 'low') {
+    if (opts.capLowerEccentric && owned.has('band') && opts.planId !== 'hands') {
+      return {
+        gearMode: 'equipment',
+        equipmentIds: ['band'],
+        equipmentLabel: 'band',
+        equipmentRationale: 'Light band prehab recommended while lower eccentric is capped.',
+      };
+    }
+    return {
+      gearMode: 'bodyweight',
+      equipmentIds: [],
+      equipmentLabel: 'Bodyweight only',
+      equipmentRationale:
+        owned.size === 0
+          ? 'Bodyweight only (no owned equipment configured).'
+          : 'Bodyweight only for low-stress mobility/recovery.',
+    };
+  }
+
+  if (opts.planId === 'climb' && opts.climbFocus === 'fingers' && !opts.suppressFingerboard) {
+    const fingerGear = ['bm2000', 'bm1000', 'pinch', 'plates', 'pulley', 'band'].filter((g) =>
+      owned.has(g),
+    );
+    if (fingerGear.length > 0) {
+      return {
+        gearMode: 'equipment',
+        equipmentIds: fingerGear,
+        equipmentLabel: fingerGear.join(', '),
+        equipmentRationale: 'Fingerboard & loading gear selected for tendon protocol.',
+      };
+    }
+  }
+
+  if (opts.planId === 'climb') {
+    const climbGear = ['rings', 'pullup_bar', 'band', 'dumbbells', 'kettlebell'].filter((g) =>
+      owned.has(g),
+    );
+    if (climbGear.length > 0) {
+      return {
+        gearMode: 'equipment',
+        equipmentIds: climbGear,
+        equipmentLabel: climbGear.join(', '),
+        equipmentRationale: 'Owned climbing strength & antagonist gear selected.',
+      };
+    }
+  }
+
+  if (opts.planId === 'run') {
+    const runGear = ['kettlebell', 'dumbbells', 'band', 'box'].filter((g) => owned.has(g));
+    if (runGear.length > 0) {
+      return {
+        gearMode: 'equipment',
+        equipmentIds: runGear,
+        equipmentLabel: runGear.join(', '),
+        equipmentRationale: 'Owned lower/trunk resistance gear selected for runner strength.',
+      };
+    }
+  }
+
+  return {
+    gearMode: 'bodyweight',
+    equipmentIds: [],
+    equipmentLabel: 'Bodyweight only',
+    equipmentRationale: 'Bodyweight conditioning prescribed.',
   };
 }
 
@@ -371,6 +465,7 @@ export async function proposeFieldworkSessions(
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
   slotDirectives?: SlotDirective[],
+  directorMemories: DirectorMemoryItem[] = [],
 ): Promise<{
   sessions: SztabSession[];
   note: string;
@@ -409,6 +504,19 @@ export async function proposeFieldworkSessions(
 
   const library = await loadFieldworkExerciseLibrary();
   const { fieldworkState, peerContext, memoryCount } = await loadFieldworkStateAndMemory(fetchImpl);
+  if (directorMemories.length > 0) {
+    const existingMems = Array.isArray((fieldworkState as any).coachMemories)
+      ? ([...(fieldworkState as any).coachMemories] as any[])
+      : [];
+    const seen = new Set(existingMems.map((m) => String(m?.fact || '').trim().toLowerCase()));
+    for (const dm of directorMemories) {
+      const f = dm.fact?.trim();
+      if (!f || seen.has(f.toLowerCase())) continue;
+      seen.add(f.toLowerCase());
+      existingMems.push({ id: dm.id, category: dm.category, fact: f, createdAt: dm.createdAt });
+    }
+    (fieldworkState as any).coachMemories = existingMems;
+  }
 
   const keyRunDates = peerSessions
     .filter(
@@ -446,9 +554,11 @@ export async function proposeFieldworkSessions(
             trackId: sd.trackId,
             planId: sd.fieldworkPlanId ?? (sd.trackId === 'runner_strength' ? 'run' : sd.trackId === 'handstands' ? 'hands' : sd.trackId === 'fingerboard' || sd.trackId === 'climbing_strength' ? 'climb' : 'cali'),
             climbFocus: sd.fieldworkClimbFocus ?? (sd.trackId === 'fingerboard' ? 'fingers' : sd.trackId === 'climbing_strength' ? 'full' : undefined),
-            intensity: sd.capLowerEccentric ? 'moderate' : 'moderate',
+            intensity: sd.intensityHint ?? (sd.capLowerEccentric ? 'low' : 'moderate'),
             capLowerEccentric: Boolean(sd.capLowerEccentric),
             suppressFingerboard: Boolean(sd.suppressFingerboard) || (sd.trackId !== 'fingerboard' && climbingExcluded),
+            ...(sd.forceBodyweight ? { forceBodyweight: true } : {}),
+            ...(sd.lockedByInstruction ? { lockedByInstruction: true } : {}),
             rationale: sd.rationale,
           }))
         : undefined;
@@ -542,6 +652,38 @@ export async function proposeFieldworkSessions(
               : entry.effortId === 'moderate'
                 ? 'moderate'
                 : 'low';
+          const availableEquip = Array.isArray((fieldworkState as any).equipmentIds)
+            ? ((fieldworkState as any).equipmentIds as string[])
+            : [];
+          const fbEquip = assigned?.forceBodyweight
+            ? {
+                gearMode: 'bodyweight' as const,
+                equipmentIds: [],
+                equipmentLabel: 'Bodyweight only',
+                equipmentRationale: 'Bodyweight only per SZTAB instruction/memory.',
+              }
+            : recommendFallbackEquipment({
+                availableEquipment: availableEquip,
+                planId: resolvedPlanId,
+                climbFocus: resolvedClimbFocus,
+                intensity: assigned?.intensityHint ?? intensity,
+                capLowerEccentric: Boolean(entry.capLowerEccentric || assigned?.capLowerEccentric),
+                suppressFingerboard: Boolean(climbingExcluded || assigned?.suppressFingerboard),
+              });
+          const resolvedGearMode: 'bodyweight' | 'equipment' = assigned?.forceBodyweight
+            ? 'bodyweight'
+            : entry.gearMode === 'bodyweight' || entry.gearMode === 'equipment'
+              ? entry.gearMode
+              : fbEquip.gearMode;
+          const resolvedEquipIds: string[] = assigned?.forceBodyweight
+            ? []
+            : Array.isArray(entry.equipmentIds)
+              ? entry.equipmentIds.map(String)
+              : fbEquip.equipmentIds;
+          const resolvedEquipLabel = assigned?.forceBodyweight
+            ? 'Bodyweight only'
+            : String(entry.equipmentLabel || fbEquip.equipmentLabel);
+          const resolvedEquipRationale = String(entry.equipmentRationale || fbEquip.equipmentRationale);
 
           const baseSession: SztabSession = {
             id: `sz-fw-${placement.date}-${category}-${idx}`,
@@ -552,10 +694,15 @@ export async function proposeFieldworkSessions(
             startTime: placement.startTime,
             durationMin: placement.durationMin,
             title: String(entry.title || `Fieldwork · ${resolvedTrackId ? resolvedTrackId.replace(/_/g, ' ') : effectiveSubFocus}`),
-            subtitle: `Fieldwork Coach Harness · ${resolvedClimbFocus ? `${resolvedPlanId}:${resolvedClimbFocus}` : effectiveSubFocus.replace(/_/g, ' ')}`,
+            subtitle: `Fieldwork Coach Harness · ${resolvedClimbFocus ? `${resolvedPlanId}:${resolvedClimbFocus}` : effectiveSubFocus.replace(/_/g, ' ')} · ${resolvedEquipLabel}`,
             category,
             fieldworkPlanId: resolvedPlanId,
             ...(resolvedClimbFocus ? { fieldworkClimbFocus: resolvedClimbFocus } : {}),
+            fieldworkGearMode: resolvedGearMode,
+            fieldworkEquipmentIds: resolvedEquipIds,
+            fieldworkEquipmentLabel: resolvedEquipLabel,
+            fieldworkEquipmentRationale: resolvedEquipRationale,
+            ...(Array.isArray(entry.blocks) ? { fieldworkBlocks: entry.blocks } : {}),
             harnessUsed: 'fieldwork-coach-harness',
             orchestratedBy: 'sztab',
             intensity,
@@ -567,8 +714,9 @@ export async function proposeFieldworkSessions(
               cns_metabolic: entry.capLowerEccentric ? 16 : 24,
               totalTss: Math.max(24, Math.round((Number(entry.minutes) || placement.durationMin) * 0.85)),
             },
-            rationale: String(entry.rationale || assigned?.rationale || entry.focus || 'Fieldwork Coach Harness session.'),
+            rationale: `${String(entry.rationale || assigned?.rationale || entry.focus || 'Fieldwork Coach Harness session.')} [${resolvedEquipLabel}]`,
             priorityTier: assigned?.priorityTier ?? dir.priorityTier,
+            ...(assigned?.lockedByInstruction ? { lockedByInstruction: true } : {}),
             deepLink: '/strength/index.html',
             exercises: validatedLib.exercises,
             exerciseIds: validatedLib.exerciseIds,
@@ -647,8 +795,26 @@ export async function proposeFieldworkSessions(
                   ? 'Joint Mobility & Prehab Flow'
                   : 'Calisthenics & Core Conditioning';
       const intensity: SztabSession['intensity'] =
-        sd.trackId === 'mobility' ? 'low' : sd.capLowerEccentric ? 'low' : 'moderate';
+        sd.intensityHint ?? (sd.trackId === 'mobility' ? 'low' : sd.capLowerEccentric ? 'low' : 'moderate');
       const tss = Math.max(20, Math.round(sd.durationMin * (intensity === 'low' ? 0.65 : 0.88)));
+      const availableEquip = Array.isArray((fieldworkState as any).equipmentIds)
+        ? ((fieldworkState as any).equipmentIds as string[])
+        : [];
+      const fbEquip = sd.forceBodyweight
+        ? {
+            gearMode: 'bodyweight' as const,
+            equipmentIds: [],
+            equipmentLabel: 'Bodyweight only',
+            equipmentRationale: 'Bodyweight only per SZTAB instruction/memory.',
+          }
+        : recommendFallbackEquipment({
+            availableEquipment: availableEquip,
+            planId,
+            climbFocus,
+            intensity,
+            capLowerEccentric: sd.capLowerEccentric,
+            suppressFingerboard: sd.suppressFingerboard || climbingExcluded,
+          });
 
       return {
         id: `sz-fw-${sd.date}-${category}-${idx}`,
@@ -659,10 +825,14 @@ export async function proposeFieldworkSessions(
         startTime: sd.startTime,
         durationMin: sd.durationMin,
         title,
-        subtitle: `Fieldwork · ${planId}${climbFocus ? `:${climbFocus}` : ''}`,
+        subtitle: `Fieldwork · ${planId}${climbFocus ? `:${climbFocus}` : ''} · ${fbEquip.equipmentLabel}`,
         category,
         fieldworkPlanId: planId,
         ...(climbFocus ? { fieldworkClimbFocus: climbFocus } : {}),
+        fieldworkGearMode: fbEquip.gearMode,
+        fieldworkEquipmentIds: fbEquip.equipmentIds,
+        fieldworkEquipmentLabel: fbEquip.equipmentLabel,
+        fieldworkEquipmentRationale: fbEquip.equipmentRationale,
         harnessUsed: 'fieldwork-library-fallback',
         orchestratedBy: 'sztab',
         intensity,
@@ -674,8 +844,9 @@ export async function proposeFieldworkSessions(
           cns_metabolic: intensity === 'low' ? 12 : 22,
           totalTss: tss,
         },
-        rationale: sd.rationale,
+        rationale: `${sd.rationale} [${fbEquip.equipmentLabel}]`,
         priorityTier: sd.priorityTier,
+        ...(sd.lockedByInstruction ? { lockedByInstruction: true } : {}),
         deepLink: '/strength/index.html',
         exercises: validatedLib.exercises,
         exerciseIds: validatedLib.exerciseIds,

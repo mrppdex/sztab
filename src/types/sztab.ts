@@ -85,7 +85,13 @@ export interface SztabSession {
   exerciseIds?: string[];
   fieldworkPlanId?: string;
   fieldworkClimbFocus?: 'full' | 'fingers';
+  fieldworkGearMode?: 'bodyweight' | 'equipment';
+  fieldworkEquipmentIds?: string[];
+  fieldworkEquipmentLabel?: string;
+  fieldworkEquipmentRationale?: string;
+  fieldworkBlocks?: unknown[];
   trackId?: TrainingTrackId;
+  lockedByInstruction?: boolean;
   proposalId?: string;
   acceptanceStatus?: AcceptanceStatus;
   decidedAt?: string;
@@ -316,6 +322,10 @@ export interface SlotDirective {
   fieldworkClimbFocus?: 'full' | 'fingers';
   capLowerEccentric?: boolean;
   suppressFingerboard?: boolean;
+  sessionCategoryHint?: string;
+  intensityHint?: 'low' | 'moderate' | 'high';
+  lockedByInstruction?: boolean;
+  forceBodyweight?: boolean;
   rationale: string;
 }
 
@@ -380,6 +390,7 @@ export interface OrchestrationProposal {
   aiLatencyMs?: number;
   aiFallbackReason?: string;
   extractedMemories?: DirectorMemoryItem[];
+  appliedMemoriesAndRules?: Array<{ source: 'revision' | 'instruction' | 'memory'; label: string }>;
 }
 
 export interface IntervalsPlannedEvent {

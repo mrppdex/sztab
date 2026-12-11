@@ -444,7 +444,28 @@ export function AgentRoundTable({
       )}
 
       {stagedProposal ? (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        <div className="space-y-4">
+          {stagedProposal.appliedMemoriesAndRules && stagedProposal.appliedMemoriesAndRules.length > 0 && (
+            <section className="sztab-card p-3.5 border-emerald-500/35 bg-emerald-500/8 space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                Applied Memories &amp; Instructions ({stagedProposal.appliedMemoriesAndRules.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {stagedProposal.appliedMemoriesAndRules.map((rule, rIdx) => (
+                  <span
+                    key={`${rule.source}-${rIdx}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
+                  >
+                    <strong className="uppercase text-[9px] text-emerald-600 dark:text-emerald-400">
+                      {rule.source}
+                    </strong>
+                    <span>{rule.label}</span>
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
           {/* Live Visual Negotiation Trace */}
           <section className="sztab-card p-5 space-y-4" aria-labelledby="trace-heading">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -556,6 +577,16 @@ export function AgentRoundTable({
                         <span className="text-xs font-bold text-[var(--text-primary)]">
                           {item.after?.title ?? item.before?.title ?? item.sessionId}
                         </span>
+                        {sport === 'fieldwork' && item.after?.fieldworkEquipmentLabel && (
+                          <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            {item.after.fieldworkEquipmentLabel}
+                          </span>
+                        )}
+                        {item.after?.lockedByInstruction && (
+                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                            Pinned by Instruction / Memory
+                          </span>
+                        )}
                       </div>
                       <span className="text-[11px] font-semibold" style={{ color: meta.accentVar }}>
                         {meta.name}
@@ -587,6 +618,7 @@ export function AgentRoundTable({
               })}
             </div>
           </section>
+          </div>
         </div>
       ) : (
         <div className="sztab-card p-8 text-center space-y-3">

@@ -6,6 +6,7 @@ import {
 } from '../engine/slotScheduler.ts';
 import type {
   CalendarBusyBlock,
+  DirectorMemoryItem,
   IntervalsWorkoutStep,
   OrchestrationConfig,
   SlotDirective,
@@ -35,6 +36,10 @@ export interface BiegatakCoachProfile {
     targetDate?: string;
     priority?: 'A' | 'B' | 'C';
   }>;
+  schedule?: {
+    restDays?: string[];
+    standingRules?: string[];
+  };
   physiology: {
     lthr: number;
     easyHrCapPctLthr: number;
@@ -145,6 +150,9 @@ export async function loadBiegatakMemoryAndProfile(
       ? { abilities: rawProfile.abilities }
       : {}),
     ...(Array.isArray(coachStore?.goals) ? { goals: coachStore.goals } : {}),
+    ...(rawProfile?.schedule && typeof rawProfile.schedule === 'object'
+      ? { schedule: rawProfile.schedule }
+      : {}),
     physiology: {
       lthr: Number(rawProfile?.physiology?.lthr || CONSERVATIVE_BASELINE_PROFILE.physiology.lthr),
       easyHrCapPctLthr: Number(
@@ -637,9 +645,12 @@ Return ONLY JSON:
           });
       if (!placement) continue;
 
-      const cat = String(raw.category || 'easy_run');
-      const intensity: SztabSession['intensity'] =
-        raw.intensity === 'high' || raw.intensity === 'moderate' || raw.intensity === 'low'
+      const cat = assigned?.sessionCategoryHint
+        ? assigned.sessionCategoryHint
+        : String(raw.category || 'easy_run');
+      const intensity: SztabSession['intensity'] = assigned?.intensityHint
+        ? assigned.intensityHint
+        : raw.intensity === 'high' || raw.intensity === 'moderate' || raw.intensity === 'low'
           ? raw.intensity
           : 'moderate';
       const rawSteps: IntervalsWorkoutStep[] = Array.isArray(raw.intervalsSteps) && raw.intervalsSteps.length > 0
@@ -675,6 +686,7 @@ Return ONLY JSON:
         },
         rationale: String(raw.rationale || assigned?.rationale || 'BiegaTak Coach Agent session.').trim(),
         priorityTier: assigned?.priorityTier ?? dir.priorityTier,
+        ...(assigned?.lockedByInstruction ? { lockedByInstruction: true } : {}),
         deepLink: '/biegatak/dist/index.html',
         distanceKm: specs.distanceKm,
         targetPace: specs.targetPace,
@@ -742,6 +754,7 @@ export async function proposeBiegatakSessions(
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
   slotDirectives?: SlotDirective[],
+  directorMemories: DirectorMemoryItem[] = [],
 ): Promise<{ sessions: SztabSession[]; note: string; usedLiveApi: boolean; harnessUsed: string }> {
   const dir = config.sportDirectives.biegatak;
   const hasSlotDirectives = Array.isArray(slotDirectives);
@@ -762,6 +775,15 @@ export async function proposeBiegatakSessions(
   }
 
   const loadedCtx = await loadBiegatakMemoryAndProfile(fetchImpl);
+  if (directorMemories.length > 0) {
+    const seen = new Set(loadedCtx.memories.map((m) => m.fact.trim().toLowerCase()));
+    for (const dm of directorMemories) {
+      const f = dm.fact?.trim();
+      if (!f || seen.has(f.toLowerCase())) continue;
+      seen.add(f.toLowerCase());
+      loadedCtx.memories.push({ category: dm.category, fact: f });
+    }
+  }
 
   // Path A: Optional live BiegaTak backend call when explicitly selected or runtime mode is live
   if (
@@ -834,15 +856,19 @@ export async function proposeBiegatakSessions(
       const tier = sd.priorityTier;
       const isLongest = idx === longestIdx && sortedSlots.length >= 2 && sd.durationMin >= 55;
       const cat =
-        isLongest
-          ? 'long_run'
-          : tier === 'primary_peak' && idx === 0
-            ? 'threshold'
-            : tier === 'primary_peak' && idx === 1 && sortedSlots.length >= 3
-              ? 'intervals'
-              : tier === 'secondary_build' && idx === 0
+        sd.sessionCategoryHint
+          ? sd.sessionCategoryHint
+          : sd.intensityHint === 'low'
+            ? 'easy_run'
+            : isLongest
+              ? 'long_run'
+              : tier === 'primary_peak' && idx === 0
                 ? 'threshold'
-                : 'easy_run';
+                : tier === 'primary_peak' && idx === 1 && sortedSlots.length >= 3
+                  ? 'intervals'
+                  : tier === 'secondary_build' && idx === 0
+                    ? 'threshold'
+                    : 'easy_run';
       const title =
         cat === 'threshold'
           ? 'Threshold Cruise Intervals'
@@ -852,7 +878,8 @@ export async function proposeBiegatakSessions(
               ? 'Steady Aerobic Long Run'
               : 'Easy Aerobic Base Run';
       const intensity: SztabSession['intensity'] =
-        cat === 'threshold' || cat === 'intervals' ? 'high' : cat === 'long_run' ? 'moderate' : 'low';
+        sd.intensityHint ??
+        (cat === 'threshold' || cat === 'intervals' ? 'high' : cat === 'long_run' ? 'moderate' : 'low');
       const rpe = cat === 'intervals' ? 8 : cat === 'threshold' ? 7 : cat === 'long_run' ? 6 : 4;
       const tss = Math.max(
         25,
@@ -898,6 +925,7 @@ export async function proposeBiegatakSessions(
         },
         rationale: sd.rationale,
         priorityTier: sd.priorityTier,
+        ...(sd.lockedByInstruction ? { lockedByInstruction: true } : {}),
         deepLink: '/biegatak/dist/index.html',
         distanceKm: specs.distanceKm,
         targetPace: specs.targetPace,

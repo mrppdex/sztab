@@ -718,6 +718,21 @@ export const sztabActions = {
       lastMessage: `Convening Head-Coach Director & 3-App Round-Table via ${providerLabel}…`,
     });
     try {
+      // Live-sync cross-app confirmed memories before Pass-1 planning
+      let activeMemories = persistedState.directorMemories ?? [];
+      try {
+        const syncedMem = await syncCrossCoachMemories(
+          activeMemories,
+          persistedState.deletedMemoryIds ?? {},
+        );
+        if (syncedMem.memories.length !== activeMemories.length || syncedMem.addedCount > 0) {
+          activeMemories = syncedMem.memories;
+          persistedState = { ...persistedState, directorMemories: activeMemories };
+        }
+      } catch {
+        // Best-effort offline fallback
+      }
+
       const proposal = await runDirectorRoundTable(
         persistedState.config,
         persistedState.sessions,
@@ -725,7 +740,7 @@ export const sztabActions = {
         persistedState.localApiKeys,
         fetch,
         {
-          directorMemories: persistedState.directorMemories ?? [],
+          directorMemories: activeMemories,
         },
       );
       // Stage extracted memories as opt-in candidates (NEVER auto-save silently)
@@ -771,14 +786,10 @@ export const sztabActions = {
 
   async reviseStagedProposal(feedback: string): Promise<OrchestrationProposal> {
     const trimmed = feedback.trim();
-    const nextConfig: OrchestrationConfig = {
-      ...persistedState.config,
-      directorPrompt: trimmed || persistedState.config.directorPrompt,
-    };
     const previousProposedSessions = persistedState.stagedProposal?.proposedSessions;
 
     emit(
-      { ...persistedState, config: nextConfig },
+      undefined,
       {
         isOrchestrating: true,
         lastMessage: `Revising proposed plan with your feedback: "${trimmed}"…`,
@@ -793,6 +804,20 @@ export const sztabActions = {
     }
 
     try {
+      let activeMemories = persistedState.directorMemories ?? [];
+      try {
+        const syncedMem = await syncCrossCoachMemories(
+          activeMemories,
+          persistedState.deletedMemoryIds ?? {},
+        );
+        if (syncedMem.memories.length !== activeMemories.length || syncedMem.addedCount > 0) {
+          activeMemories = syncedMem.memories;
+          persistedState = { ...persistedState, directorMemories: activeMemories };
+        }
+      } catch {
+        // Best-effort offline fallback
+      }
+
       const proposal = await runDirectorRoundTable(
         persistedState.config,
         persistedState.sessions,
@@ -802,7 +827,7 @@ export const sztabActions = {
         {
           previousProposedSessions,
           revisionFeedback: trimmed,
-          directorMemories: persistedState.directorMemories ?? [],
+          directorMemories: activeMemories,
         },
       );
       const existingFacts = new Set(

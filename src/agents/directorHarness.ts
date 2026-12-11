@@ -1,5 +1,9 @@
 import { analyzeCausalEdges, findBusyConflicts } from '../engine/interference.ts';
 import {
+  parseCalendarConstraints,
+  type ParsedCalendarConstraints,
+} from '../engine/calendarConstraints.ts';
+import {
   defaultStartTimeForSlot,
   enforcePlanConstraints,
   findBestPlacement,
@@ -209,18 +213,22 @@ function extractDeterministicMemories(
     .filter((s) => s.length >= 10);
 
   for (const sentence of sentences) {
-    const m = sentence.match(/^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|always|never)\b[:,]?\s*(.+)$/i);
-    if (!m) continue;
-    const fact = (/^(always|never)\b/i.test(sentence) ? sentence : m[1]).trim();
+    const m = sentence.match(/^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|always|never|prefer)\b[:,]?\s*(.+)$/i);
+    const naturalScheduleOrRule =
+      /\b(?:rest\s+day|keep\s+\w+\s+off|only\s+\d+\s+runs?|bodyweight\s+only|no\s+equipment|avoid\s+\w+|targeting\s+|achilles|pulley|tendon)\b/i.test(sentence);
+    if (!m && !naturalScheduleOrRule) continue;
+    const fact = (m && !/^(always|never|prefer)\b/i.test(sentence) ? m[1] : sentence).trim();
     if (fact.length < 6 || existingFacts.has(fact.toLowerCase())) continue;
     existingFacts.add(fact.toLowerCase());
     const cat: DirectorMemoryCategory = /pain|injur|tendon|achilles|knee|pulley|sore|hamstring/i.test(fact)
       ? 'injury'
-      : /mon|tue|wed|thu|fri|sat|sun|lunch|evening|morning|holiday|travel/i.test(fact)
-        ? 'schedule'
-        : /goal|race|marathon|comp/i.test(fact)
-          ? 'goal'
-          : 'preference';
+      : /bodyweight|equipment|barbell|hangboard|rings|kettlebell/i.test(fact)
+        ? 'equipment'
+        : /mon|tue|wed|thu|fri|sat|sun|lunch|evening|morning|holiday|travel|rest\s+day|off\b/i.test(fact)
+          ? 'schedule'
+          : /goal|race|marathon|comp|target/i.test(fact)
+            ? 'goal'
+            : 'preference';
     out.push({
       id: `mem-dir-${Date.now().toString(36)}-${out.length}`,
       source: 'athlete',
@@ -230,7 +238,7 @@ function extractDeterministicMemories(
       createdAt: nowIso,
       updatedAt: nowIso,
     });
-    if (out.length >= 3) break;
+    if (out.length >= 4) break;
   }
   return out;
 }
@@ -358,9 +366,398 @@ function tierForRank(rank: number, sportDirTier?: PriorityTier): PriorityTier {
  * - 36-48h eccentric-leg budget across quality/long `running` + `runner_strength`/`calisthenics`
  * Outputs Slot Directives ONLY (zero hardcoded paces or exercises).
  */
+export function enforceCalendarConstraintsOnDirectives(
+  directives: SlotDirective[],
+  config: OrchestrationConfig,
+  _busyBlocks: CalendarBusyBlock[],
+  constraints?: ParsedCalendarConstraints,
+): SlotDirective[] {
+  if (!constraints) return directives;
+
+  const availByDate = new Map(config.availability.map((a) => [a.date, a]));
+  let working = directives.map((d) => ({ ...d }));
+
+  // 1. Remove directives on blocked dates/slots unless locked
+  working = working.filter((d) => {
+    if (d.lockedByInstruction) return true;
+    if (constraints.blockedDates.has(d.date)) return false;
+    if (constraints.blockedSportDates.get(d.sport)?.has(d.date)) return false;
+    if (constraints.blockedTrackDates.get(d.trackId)?.has(d.date)) return false;
+    if (constraints.blockedDaySlots.get(d.date)?.has(d.slot)) return false;
+    if (constraints.injuryAndModalityFlags.suppressFingerboard && d.trackId === 'fingerboard') return false;
+    if (constraints.sportCountOverrides[d.sport] === 0) return false;
+    if (constraints.trackCountOverrides[d.trackId] === 0) return false;
+    return true;
+  });
+
+  // 2. Guarantee all pinnedAssignments exist and are lockedByInstruction: true
+  for (const pin of constraints.pinnedAssignments) {
+    if (constraints.sportCountOverrides[pin.sport] === 0) continue;
+    if (constraints.trackCountOverrides[pin.trackId] === 0) continue;
+
+    const avail = availByDate.get(pin.date) ?? config.availability[0];
+    const openSlots = getOpenSlotsForDay(avail);
+    const chosenSlot: TimeSlot =
+      pin.slot && openSlots.includes(pin.slot)
+        ? pin.slot
+        : pin.slot ?? openSlots[0] ?? 'evening';
+    const startTime = defaultStartTimeForSlot(chosenSlot);
+
+    const existingIdx = working.findIndex(
+      (d) => d.trackId === pin.trackId && d.date === pin.date,
+    );
+    const unlockedSameTrackIdx =
+      existingIdx === -1
+        ? working.findIndex((d) => d.trackId === pin.trackId && !d.lockedByInstruction)
+        : -1;
+
+    const targetDur = pin.durationMin ??
+      (existingIdx >= 0 ? working[existingIdx].durationMin : unlockedSameTrackIdx >= 0 ? working[unlockedSameTrackIdx].durationMin : 50);
+    const cappedDur = chosenSlot === 'lunch' ? Math.min(targetDur, LUNCH_MAX_MINUTES) : targetDur;
+
+    const pinnedDirective: SlotDirective = {
+      id: `slot-pin-${pin.trackId}-${pin.date}`,
+      trackId: pin.trackId,
+      sport: pin.sport,
+      rank: 1,
+      date: pin.date,
+      slot: chosenSlot,
+      startTime,
+      durationMin: Math.max(25, cappedDur),
+      priorityTier: config.sportDirectives[pin.sport]?.priorityTier === 'excluded'
+        ? 'maintenance'
+        : config.sportDirectives[pin.sport]?.priorityTier ?? 'secondary_build',
+      ...(pin.trackId === 'fingerboard'
+        ? { fieldworkPlanId: 'climb' as const, fieldworkClimbFocus: 'fingers' as const }
+        : pin.trackId === 'climbing_strength'
+          ? { fieldworkPlanId: 'climb' as const, fieldworkClimbFocus: 'full' as const }
+          : pin.trackId === 'runner_strength'
+            ? { fieldworkPlanId: 'run' as const }
+            : pin.trackId === 'handstands'
+              ? { fieldworkPlanId: 'hands' as const }
+              : pin.sport === 'fieldwork'
+                ? { fieldworkPlanId: 'cali' as const }
+                : {}),
+      ...(pin.sessionCategoryHint ? { sessionCategoryHint: pin.sessionCategoryHint } : {}),
+      ...(pin.intensityHint ? { intensityHint: pin.intensityHint } : {}),
+      ...(pin.forceBodyweight ? { forceBodyweight: true } : {}),
+      lockedByInstruction: true,
+      rationale: `Pinned by instruction/memory: "${pin.sourceText}"`,
+    };
+
+    if (existingIdx >= 0) {
+      working[existingIdx] = { ...working[existingIdx], ...pinnedDirective };
+    } else if (unlockedSameTrackIdx >= 0) {
+      working[unlockedSameTrackIdx] = pinnedDirective;
+    } else {
+      working.push(pinnedDirective);
+    }
+  }
+
+  // 3. Enforce trackCountOverrides & sportCountOverrides (keep locked directives first)
+  for (const [trackId, cap] of Object.entries(constraints.trackCountOverrides) as Array<[TrainingTrackId, number]>) {
+    if (typeof cap !== 'number') continue;
+    const matching = working.filter((d) => d.trackId === trackId);
+    if (matching.length > cap) {
+      const locked = matching.filter((d) => d.lockedByInstruction);
+      const unlocked = matching.filter((d) => !d.lockedByInstruction);
+      const keepSet = new Set([...locked, ...unlocked].slice(0, cap).map((d) => d.id));
+      working = working.filter((d) => d.trackId !== trackId || keepSet.has(d.id));
+    }
+  }
+
+  for (const [sport, cap] of Object.entries(constraints.sportCountOverrides) as Array<[SportId, number]>) {
+    if (typeof cap !== 'number') continue;
+    const matching = working.filter((d) => d.sport === sport);
+    if (matching.length > cap) {
+      const locked = matching.filter((d) => d.lockedByInstruction);
+      const unlocked = matching.filter((d) => !d.lockedByInstruction);
+      const keepSet = new Set([...locked, ...unlocked].slice(0, cap).map((d) => d.id));
+      working = working.filter((d) => d.sport !== sport || keepSet.has(d.id));
+    }
+  }
+
+  // 4. Enforce duration caps and injury/modality flags
+  return working.map((d) => {
+    let dur = d.durationMin;
+    const dateCap = constraints.maxDurationByDate.get(d.date);
+    const sportCap = constraints.maxDurationBySport[d.sport];
+    const avail = availByDate.get(d.date);
+    const wdCap = avail && !avail.anytime ? constraints.weekdayMaxDurationMin : undefined;
+    for (const c of [dateCap, sportCap, wdCap]) {
+      if (typeof c === 'number' && c > 0) dur = Math.min(dur, c);
+    }
+    if (d.slot === 'lunch') dur = Math.min(dur, LUNCH_MAX_MINUTES);
+
+    const isRun = d.sport === 'biegatak';
+    const isFw = d.sport === 'fieldwork';
+    return {
+      ...d,
+      durationMin: Math.max(25, dur),
+      ...(isRun && constraints.injuryAndModalityFlags.easyRunsOnly
+        ? { sessionCategoryHint: 'easy_run', intensityHint: 'low' as const }
+        : {}),
+      ...(isFw && constraints.injuryAndModalityFlags.capLowerEccentric
+        ? { capLowerEccentric: true }
+        : {}),
+      ...(isFw && constraints.injuryAndModalityFlags.suppressFingerboard
+        ? { suppressFingerboard: true }
+        : {}),
+      ...(isFw && constraints.injuryAndModalityFlags.forceBodyweight
+        ? { forceBodyweight: true }
+        : {}),
+    };
+  });
+}
+
+interface Pass1AiResult {
+  ok: boolean;
+  summary?: string;
+  appliedRules?: Array<{ source: 'revision' | 'instruction' | 'memory'; label: string }>;
+  slotDirectives?: SlotDirective[];
+  newMemories?: Array<{ category?: string; fact?: string }>;
+  modelUsed?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export async function callDirectorPass1Ai(
+  config: OrchestrationConfig,
+  busyBlocks: CalendarBusyBlock[],
+  directorMemories: DirectorMemoryItem[],
+  constraints: ParsedCalendarConstraints,
+  apiKeys?: { deepseek?: string; gemini?: string },
+  fetchImpl: typeof fetch = fetch,
+  revisionContext?: {
+    previousProposedSessions?: SztabSession[];
+    revisionFeedback?: string;
+  },
+): Promise<Pass1AiResult> {
+  const t0 = Date.now();
+  const provider = config.aiProvider;
+  const key =
+    provider === 'deepseek'
+      ? apiKeys?.deepseek?.trim()
+      : provider === 'gemini'
+        ? apiKeys?.gemini?.trim()
+        : '';
+  if (!key) {
+    return { ok: false, latencyMs: 0, error: `No ${provider} API key configured.` };
+  }
+
+  const tracks = resolveOrderedTracks(config);
+  const system = `You are the SZTAB Head-Coach Director (Pass 1 Calendar & Load Planner).
+Your ONLY job is to assign training slotDirectives onto the 7-day availability calendar. NEVER prescribe running paces, HR zones, or strength exercises (the specialist coaches do that in Pass 2).
+Strict priority order:
+1. Revision Feedback (highest)
+2. Athlete Brief (directorPrompt)
+3. Director Memory Bank (all active facts across coaches)
+4. Ordered Tracks & Availability
+Enforce 48h spacing between fingerboard + wall_climbing, 36-48h spacing between key running and runner_strength, and NEVER schedule on blockedDates.
+Return ONLY JSON:
+{
+  "summary": "1-2 concise sentences",
+  "appliedRules": [{ "source": "revision|instruction|memory", "label": "rule applied" }],
+  "newMemories": [{ "category": "schedule|injury|equipment|preference|goal", "fact": "optional durable fact" }],
+  "slotDirectives": [
+    {
+      "trackId": "running|fingerboard|wall_climbing|climbing_strength|runner_strength|calisthenics|handstands|mobility",
+      "sport": "biegatak|fieldwork|cruxlab",
+      "date": "YYYY-MM-DD",
+      "slot": "lunch|evening|anytime",
+      "durationMin": 50,
+      "sessionCategoryHint": "optional e.g. easy_run|threshold|long_run|endurance_arc",
+      "intensityHint": "optional low|moderate|high",
+      "lockedByInstruction": false,
+      "forceBodyweight": false,
+      "rationale": "1 concise sentence"
+    }
+  ]
+}`;
+
+  const user = JSON.stringify({
+    weekStartIso: config.weekStartIso,
+    availability: config.availability,
+    busyBlocks,
+    orderedTracks: tracks,
+    directorPrompt: config.directorPrompt?.trim() || undefined,
+    revisionFeedback: revisionContext?.revisionFeedback?.trim() || undefined,
+    previousProposedSessions: revisionContext?.previousProposedSessions?.map((s) => ({
+      id: s.id,
+      sport: s.sport,
+      trackId: s.trackId,
+      date: s.date,
+      slot: s.slot,
+      durationMin: s.durationMin,
+      category: s.category,
+      title: s.title,
+    })),
+    directorMemoryBank: rankAndSelectMemories(directorMemories).map((m) => ({
+      source: m.source,
+      category: m.category,
+      fact: m.fact,
+      pinned: Boolean(m.pinned),
+    })),
+    parsedConstraints: {
+      blockedDates: [...constraints.blockedDates],
+      pinnedAssignments: constraints.pinnedAssignments,
+      sportCountOverrides: constraints.sportCountOverrides,
+      trackCountOverrides: constraints.trackCountOverrides,
+      injuryAndModalityFlags: constraints.injuryAndModalityFlags,
+      appliedRules: constraints.appliedRules,
+    },
+  });
+
+  try {
+    let rawText = '';
+    const model =
+      provider === 'deepseek'
+        ? config.aiModel?.includes('deepseek')
+          ? config.aiModel
+          : 'deepseek-chat'
+        : config.aiModel?.includes('gemini')
+          ? config.aiModel
+          : 'gemini-2.5-flash';
+
+    if (provider === 'deepseek') {
+      const body: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        max_tokens: 4096,
+      };
+      if (!model.includes('reasoner')) {
+        body.response_format = { type: 'json_object' };
+        body.temperature = 0.2;
+      }
+      const res = await fetchImpl('https://api.deepseek.com/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!res.ok) {
+        return { ok: false, modelUsed: model, latencyMs: Date.now() - t0, error: `HTTP ${res.status}` };
+      }
+      const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      rawText = json.choices?.[0]?.message?.content ?? '';
+    } else {
+      const res = await fetchImpl(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: user }] }],
+            generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+          }),
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      if (!res.ok) {
+        return { ok: false, modelUsed: model, latencyMs: Date.now() - t0, error: `HTTP ${res.status}` };
+      }
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    }
+
+    const parsed = extractJsonObject(rawText) as {
+      summary?: string;
+      appliedRules?: Array<{ source?: string; label?: string }>;
+      newMemories?: Array<{ category?: string; fact?: string }>;
+      slotDirectives?: Array<Record<string, any>>;
+    } | null;
+
+    if (!parsed || !Array.isArray(parsed.slotDirectives) || parsed.slotDirectives.length === 0) {
+      return { ok: false, modelUsed: model, latencyMs: Date.now() - t0, error: 'Invalid Pass-1 slotDirectives JSON' };
+    }
+
+    const validDates = new Set(config.availability.map((a) => a.date));
+    const slotDirectives: SlotDirective[] = parsed.slotDirectives
+      .filter((d) => d && validDates.has(String(d.date)) && d.trackId && d.sport)
+      .map((d, idx) => {
+        const slot: TimeSlot =
+          d.slot === 'lunch' || d.slot === 'evening' || d.slot === 'anytime' ? d.slot : 'evening';
+        const sport: SportId =
+          d.sport === 'biegatak' || d.sport === 'fieldwork' || d.sport === 'cruxlab' ? d.sport : 'biegatak';
+        const trackId = String(d.trackId) as TrainingTrackId;
+        return {
+          id: `slot-ai-${trackId}-${d.date}-${idx}`,
+          trackId,
+          sport,
+          rank: idx + 1,
+          date: String(d.date),
+          slot,
+          startTime: defaultStartTimeForSlot(slot),
+          durationMin: Math.max(25, Math.min(150, Math.round(Number(d.durationMin) || 50))),
+          priorityTier: config.sportDirectives[sport]?.priorityTier === 'excluded'
+            ? 'maintenance'
+            : config.sportDirectives[sport]?.priorityTier ?? 'secondary_build',
+          ...(trackId === 'fingerboard'
+            ? { fieldworkPlanId: 'climb' as const, fieldworkClimbFocus: 'fingers' as const }
+            : trackId === 'climbing_strength'
+              ? { fieldworkPlanId: 'climb' as const, fieldworkClimbFocus: 'full' as const }
+              : trackId === 'runner_strength'
+                ? { fieldworkPlanId: 'run' as const }
+                : trackId === 'handstands'
+                  ? { fieldworkPlanId: 'hands' as const }
+                  : sport === 'fieldwork'
+                    ? { fieldworkPlanId: 'cali' as const }
+                    : {}),
+          ...(d.sessionCategoryHint ? { sessionCategoryHint: String(d.sessionCategoryHint) } : {}),
+          ...(d.intensityHint === 'low' || d.intensityHint === 'moderate' || d.intensityHint === 'high'
+            ? { intensityHint: d.intensityHint }
+            : {}),
+          ...(d.lockedByInstruction ? { lockedByInstruction: true } : {}),
+          ...(d.forceBodyweight ? { forceBodyweight: true } : {}),
+          rationale: String(d.rationale || 'AI Pass-1 slot directive'),
+        };
+      });
+
+    if (slotDirectives.length === 0) {
+      return { ok: false, modelUsed: model, latencyMs: Date.now() - t0, error: 'No valid dates in Pass-1 slotDirectives' };
+    }
+
+    return {
+      ok: true,
+      summary: parsed.summary,
+      appliedRules: Array.isArray(parsed.appliedRules)
+        ? parsed.appliedRules
+            .filter((r) => r?.label)
+            .map((r) => ({
+              source:
+                r.source === 'revision' || r.source === 'instruction' || r.source === 'memory'
+                  ? r.source
+                  : 'instruction',
+              label: String(r.label),
+            }))
+        : undefined,
+      slotDirectives,
+      newMemories: parsed.newMemories,
+      modelUsed: model,
+      latencyMs: Date.now() - t0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      error: err instanceof Error ? err.message : 'Pass-1 AI error',
+    };
+  }
+}
+
 export function allocateSlotDirectives(
   config: OrchestrationConfig,
   busyBlocks: CalendarBusyBlock[] = [],
+  constraints?: ParsedCalendarConstraints,
 ): { directives: SlotDirective[]; notes: string[] } {
   const tracks = resolveOrderedTracks(config).filter(
     (t) => t.enabled && t.targetSessionsPerWeek > 0 && t.maxHoursPerWeek > 0,
@@ -404,9 +801,18 @@ export function allocateSlotDirectives(
 
     let placedCount = 0;
     for (let i = 0; i < track.targetSessionsPerWeek; i++) {
-      const avoidDates = new Set<string>();
+      const avoidDates = new Set<string>([
+        ...(constraints?.blockedDates ?? []),
+        ...(constraints?.blockedSportDates?.get(track.sport) ?? []),
+        ...(constraints?.blockedTrackDates?.get(track.trackId) ?? []),
+      ]);
       for (const sd of directives) {
         if (sd.trackId === track.trackId) avoidDates.add(sd.date);
+      }
+      if (constraints?.allowedOnlyDates && constraints.allowedOnlyDates.size > 0) {
+        for (const a of config.availability) {
+          if (!constraints.allowedOnlyDates.has(a.date)) avoidDates.add(a.date);
+        }
       }
 
       // Enforce 48h finger/pulley budget across fingerboard + wall_climbing
@@ -550,7 +956,13 @@ export function allocateSlotDirectives(
     notes.push(`Rank #${track.rank} ${track.trackId}: ${placedCount}/${track.targetSessionsPerWeek} slot(s)`);
   }
 
-  return { directives, notes };
+  const finalDirectives = enforceCalendarConstraintsOnDirectives(
+    directives,
+    config,
+    busyBlocks,
+    constraints,
+  );
+  return { directives: finalDirectives, notes };
 }
 
 export async function runDirectorRoundTable(
@@ -563,18 +975,27 @@ export async function runDirectorRoundTable(
     previousProposedSessions?: SztabSession[];
     revisionFeedback?: string;
     directorMemories?: DirectorMemoryItem[];
+    biegatakSchedule?: { restDays?: string[]; standingRules?: string[] } | null;
   },
 ): Promise<OrchestrationProposal> {
   const now = () => new Date().toISOString();
   const trace: NegotiationTurn[] = [];
 
-  const directorMemories = options?.directorMemories ?? [];
-  const keyMemoryHints = rankAndSelectMemories(directorMemories)
+  const directorMemories = rankAndSelectMemories(options?.directorMemories ?? []);
+  const keyMemoryHints = directorMemories
     .filter((m) => m.pinned || m.category === 'injury' || m.source === 'athlete')
     .slice(0, 6)
     .map((m) => `[${m.source}/${m.category}] ${m.fact}`);
 
   const revisionFeedback = options?.revisionFeedback?.trim() || '';
+  const constraints = parseCalendarConstraints({
+    config,
+    revisionFeedback,
+    directorMemories,
+    previousProposedSessions: options?.previousProposedSessions,
+    biegatakSchedule: options?.biegatakSchedule,
+  });
+
   const combinedPrompt = [
     config.directorPrompt?.trim(),
     revisionFeedback ? `Revision feedback: ${revisionFeedback}` : '',
@@ -612,11 +1033,67 @@ export async function runDirectorRoundTable(
     });
   }
 
-  // Pass 1: SZTAB Coordinator Calendar & Load Allocation (Slot Directives ONLY)
-  const pass1 = allocateSlotDirectives(effectiveConfig, busyBlocks);
-  const runningDirectives = pass1.directives.filter((d) => d.sport === 'biegatak');
-  const fieldworkDirectives = pass1.directives.filter((d) => d.sport === 'fieldwork');
-  const cruxlabDirectives = pass1.directives.filter((d) => d.sport === 'cruxlab');
+  // Pass 1: AI Director Pass-1 Calendar Planner (when keyed) + Hard Constraint Validator
+  const hasProviderKey =
+    effectiveConfig.aiProvider === 'deepseek'
+      ? Boolean(apiKeys?.deepseek?.trim())
+      : effectiveConfig.aiProvider === 'gemini'
+        ? Boolean(apiKeys?.gemini?.trim())
+        : false;
+
+  let pass1Directives: SlotDirective[];
+  let pass1Notes: string[] = [];
+  let pass1AiUsed = false;
+  let pass1AiModel: string | undefined;
+  let pass1AiLatencyMs: number | undefined;
+  let pass1AiSummary: string | undefined;
+  let pass1AiFallbackReason: string | undefined =
+    (effectiveConfig.aiProvider === 'deepseek' || effectiveConfig.aiProvider === 'gemini') && !hasProviderKey
+      ? `No ${effectiveConfig.aiProvider === 'deepseek' ? 'DeepSeek' : 'Gemini'} API key configured.`
+      : undefined;
+  let aiNewMemories: Array<{ category?: string; fact?: string }> = [];
+
+  if ((effectiveConfig.aiProvider === 'deepseek' || effectiveConfig.aiProvider === 'gemini') && hasProviderKey) {
+    const pass1Ai = await callDirectorPass1Ai(
+      config,
+      busyBlocks,
+      directorMemories,
+      constraints,
+      apiKeys,
+      fetchImpl,
+      {
+        previousProposedSessions: options?.previousProposedSessions,
+        revisionFeedback: revisionFeedback || undefined,
+      },
+    );
+    pass1AiLatencyMs = pass1Ai.latencyMs;
+    pass1AiModel = pass1Ai.modelUsed;
+    if (pass1Ai.ok && pass1Ai.slotDirectives?.length) {
+      pass1Directives = enforceCalendarConstraintsOnDirectives(
+        pass1Ai.slotDirectives,
+        effectiveConfig,
+        busyBlocks,
+        constraints,
+      );
+      pass1AiUsed = true;
+      pass1AiSummary = pass1Ai.summary;
+      if (Array.isArray(pass1Ai.newMemories)) aiNewMemories = pass1Ai.newMemories;
+      pass1Notes = [`AI Pass-1 (${pass1Ai.modelUsed}) allocated ${pass1Directives.length} slots`];
+    } else {
+      pass1AiFallbackReason = pass1Ai.error;
+      const det = allocateSlotDirectives(effectiveConfig, busyBlocks, constraints);
+      pass1Directives = det.directives;
+      pass1Notes = det.notes;
+    }
+  } else {
+    const det = allocateSlotDirectives(effectiveConfig, busyBlocks, constraints);
+    pass1Directives = det.directives;
+    pass1Notes = det.notes;
+  }
+
+  const runningDirectives = pass1Directives.filter((d) => d.sport === 'biegatak');
+  const fieldworkDirectives = pass1Directives.filter((d) => d.sport === 'fieldwork');
+  const cruxlabDirectives = pass1Directives.filter((d) => d.sport === 'cruxlab');
   const peerFingerDates = fieldworkDirectives
     .filter((d) => d.trackId === 'fingerboard')
     .map((d) => d.date);
@@ -625,9 +1102,9 @@ export async function runDirectorRoundTable(
     id: 'turn-1-pass1-slots',
     round: 1,
     speaker: 'director',
-    speakerLabel: 'Head-Coach Director (Pass 1)',
+    speakerLabel: pass1AiUsed ? `Head-Coach Director (Pass 1 · ${pass1AiModel})` : 'Head-Coach Director (Pass 1)',
     stance: 'propose',
-    message: `Allocated ${pass1.directives.length} priority-ordered slot directives (${pass1.notes.join(' · ')}) with 48h finger & 36-48h leg budgets.`,
+    message: `Allocated ${pass1Directives.length} priority-ordered slot directives (${pass1Notes.join(' · ')}) with 48h finger & 36-48h leg budgets.${constraints.appliedRules.length > 0 ? ` Applied ${constraints.appliedRules.length} rule(s).` : ''}`,
     timestamp: now(),
   });
 
@@ -639,6 +1116,7 @@ export async function runDirectorRoundTable(
     apiKeys,
     fetchImpl,
     runningDirectives,
+    directorMemories,
   );
   trace.push({
     id: 'turn-1-biegatak',
@@ -659,6 +1137,7 @@ export async function runDirectorRoundTable(
     fetchImpl,
     cruxlabDirectives,
     peerFingerDates,
+    directorMemories,
   );
   trace.push({
     id: 'turn-1-cruxlab',
@@ -678,6 +1157,7 @@ export async function runDirectorRoundTable(
     apiKeys,
     fetchImpl,
     fieldworkDirectives,
+    directorMemories,
   );
   trace.push({
     id: 'turn-1-fieldwork',
@@ -694,6 +1174,7 @@ export async function runDirectorRoundTable(
     [...biegatakRes.sessions, ...cruxlabRes.sessions, ...fieldworkRes.sessions],
     effectiveConfig,
     busyBlocks,
+    constraints,
   );
 
   // Pass 3: Verify combined system loads and causal edges without mutating domain paces or exercises
@@ -702,22 +1183,53 @@ export async function runDirectorRoundTable(
 
   if (critical.length > 0) {
     for (const edge of critical) {
+      const source = combined.find((s) => s.id === edge.sourceSessionId);
       const target = combined.find((s) => s.id === edge.targetSessionId);
       if (!target) continue;
 
-      const others = combined.filter((s) => s.id !== target.id);
-      const currentDayIdx = effectiveConfig.availability.findIndex((a) => a.date === target.date);
-      const avoidDates = new Set<string>([target.date]);
+      // Never move a lockedByInstruction session off its pinned date
+      const movable = !target.lockedByInstruction
+        ? target
+        : source && !source.lockedByInstruction
+          ? source
+          : null;
+
+      if (!movable) {
+        trace.push({
+          id: `turn-2-modulate-locked-${edge.id}`,
+          round: 2,
+          speaker: 'director',
+          speakerLabel: 'Head-Coach Director',
+          stance: 'challenge',
+          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Both sessions are pinned by instruction — lowering intensity/load on "${target.title}" to protect recovery.`,
+          affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
+          timestamp: now(),
+        });
+        combined = combined.map((s) =>
+          s.id === target.id
+            ? modulateSessionLoad(s, 0.72, `Cleared ${edge.ruleId} while honoring pinned dates`)
+            : s,
+        );
+        continue;
+      }
+
+      const others = combined.filter((s) => s.id !== movable.id);
+      const currentDayIdx = effectiveConfig.availability.findIndex((a) => a.date === movable.date);
+      const avoidDates = new Set<string>([
+        movable.date,
+        ...constraints.blockedDates,
+        ...(constraints.blockedSportDates.get(movable.sport) ?? []),
+      ]);
       const placement = findBestPlacement(effectiveConfig, others, busyBlocks, {
         preferredDayOffsets: [
           (currentDayIdx + 1) % 7,
           (currentDayIdx + 2) % 7,
           (currentDayIdx + 6) % 7,
         ],
-        preferredSlots: [target.slot],
-        desiredDurationMin: target.durationMin,
+        preferredSlots: [movable.slot],
+        desiredDurationMin: movable.durationMin,
         avoidDates,
-        avoidSameSportOnDay: target.sport,
+        avoidSameSportOnDay: movable.sport,
       });
 
       if (placement) {
@@ -727,13 +1239,13 @@ export async function runDirectorRoundTable(
           speaker: 'director',
           speakerLabel: 'Head-Coach Director',
           stance: 'challenge',
-          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Moving "${target.title}" to ${placement.date} (${placement.slot.toUpperCase()} ${placement.startTime}).`,
+          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Moving "${movable.title}" to ${placement.date} (${placement.slot.toUpperCase()} ${placement.startTime}).`,
           affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
           timestamp: now(),
         });
 
         combined = combined.map((s) =>
-          s.id === target.id
+          s.id === movable.id
             ? {
                 ...s,
                 date: placement.date,
@@ -745,19 +1257,18 @@ export async function runDirectorRoundTable(
             : s,
         );
       } else {
-        // Cannot move cleanly -> modulate load/intensity instead of cutting volume
         trace.push({
           id: `turn-2-modulate-${edge.id}`,
           round: 2,
           speaker: 'director',
           speakerLabel: 'Head-Coach Director',
           stance: 'challenge',
-          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Keeping target duration on "${target.title}" and lowering intensity/load to protect recovery.`,
+          message: `Interference detected: ${edge.title} (${edge.hoursApart}h). Keeping target duration on "${movable.title}" and lowering intensity/load to protect recovery.`,
           affectedSessionIds: [edge.sourceSessionId, edge.targetSessionId],
           timestamp: now(),
         });
         combined = combined.map((s) =>
-          s.id === target.id
+          s.id === movable.id
             ? modulateSessionLoad(s, 0.72, `Cleared ${edge.ruleId} without cutting volume`)
             : s,
         );
@@ -801,27 +1312,37 @@ export async function runDirectorRoundTable(
   }
 
   // Pass 3 Summary & Extracted Memory Candidates (never overwrite specialist paces/exercises)
-  const hasProviderKey =
-    effectiveConfig.aiProvider === 'deepseek'
-      ? Boolean(apiKeys?.deepseek?.trim())
-      : effectiveConfig.aiProvider === 'gemini'
-        ? Boolean(apiKeys?.gemini?.trim())
-        : false;
   const aiUsed =
     (effectiveConfig.aiProvider === 'deepseek' || effectiveConfig.aiProvider === 'gemini') &&
     hasProviderKey &&
-    biegatakRes.harnessUsed === 'biegatak-coach-harness';
-  const aiModelUsed = aiUsed ? effectiveConfig.aiModel : undefined;
-  const aiLatencyMs: number | undefined = undefined;
-  const aiFallbackReason: string | undefined =
-    (effectiveConfig.aiProvider === 'deepseek' || effectiveConfig.aiProvider === 'gemini') && !hasProviderKey
-      ? `No ${effectiveConfig.aiProvider === 'deepseek' ? 'DeepSeek' : 'Gemini'} API key configured.`
-      : undefined;
-  const aiSummary: string | undefined = undefined;
+    (pass1AiUsed || biegatakRes.harnessUsed === 'biegatak-coach-harness');
+  const aiModelUsed = aiUsed ? pass1AiModel ?? effectiveConfig.aiModel : undefined;
+  const aiLatencyMs = pass1AiLatencyMs;
+  const aiFallbackReason = !aiUsed ? pass1AiFallbackReason : undefined;
+  const aiSummary = pass1AiSummary;
   const extractedMemories: DirectorMemoryItem[] = extractDeterministicMemories(
     [config.directorPrompt, revisionFeedback].filter(Boolean).join('. '),
     directorMemories,
   );
+  for (const rawMem of aiNewMemories.slice(0, 3)) {
+    const fact = typeof rawMem?.fact === 'string' ? rawMem.fact.trim() : '';
+    if (!fact) continue;
+    if (
+      directorMemories.some((m) => m.fact.trim().toLowerCase() === fact.toLowerCase()) ||
+      extractedMemories.some((m) => m.fact.trim().toLowerCase() === fact.toLowerCase())
+    ) {
+      continue;
+    }
+    extractedMemories.push({
+      id: `mem-ai-${Date.now().toString(36)}-${extractedMemories.length}`,
+      source: 'director',
+      category: (rawMem.category as DirectorMemoryCategory) || 'preference',
+      fact,
+      pinned: true,
+      createdAt: now(),
+      updatedAt: now(),
+    });
+  }
 
   // Final Sign-Off
   const remainingCritical = edges.filter((e) => e.severity === 'critical').length;
@@ -861,5 +1382,6 @@ export async function runDirectorRoundTable(
     aiLatencyMs,
     aiFallbackReason,
     ...(extractedMemories.length > 0 ? { extractedMemories } : {}),
+    ...(constraints.appliedRules.length > 0 ? { appliedMemoriesAndRules: constraints.appliedRules } : {}),
   };
 }

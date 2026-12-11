@@ -903,6 +903,57 @@ describe('Cloud Sync API protocol', () => {
       delete (globalThis as any).window;
     }
   });
+
+  it('pushes Fieldwork pendingSztabProposal with sessions, schedule, climbFocus, and equipment fields', () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    demo.activeProposalId = 'sztab-prop-equip-1';
+    demo.sessions = demo.sessions.map((s) =>
+      s.sport === 'fieldwork'
+        ? {
+            ...s,
+            trackId: 'fingerboard',
+            fieldworkPlanId: 'climb',
+            fieldworkClimbFocus: 'fingers',
+            fieldworkGearMode: 'equipment',
+            fieldworkEquipmentIds: ['bm2000', 'band'],
+            fieldworkEquipmentLabel: 'bm2000, band',
+            fieldworkEquipmentRationale: 'Fingerboard & band selected.',
+            fieldworkBlocks: [{ id: 'blk-1', name: 'Max Hang', exercises: [] }],
+          }
+        : s,
+    );
+
+    const storeMap = new Map<string, string>();
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+    try {
+      writeCrossAppLocalMirrors(demo);
+      const fwAdaptive = JSON.parse(storeMap.get(FIELDWORK_ADAPTIVE_KEY)!);
+      const prop = fwAdaptive.pendingSztabProposal;
+      expect(prop.status).toBe('pending');
+      expect(prop.acceptanceStatus).toBe('pending');
+      expect(Array.isArray(prop.sessions)).toBe(true);
+      expect(prop.sessions.length).toBeGreaterThan(0);
+      expect(prop.schedule[prop.sessions[0].date]).toBeDefined();
+      expect(prop.sessions[0].climbFocus).toBe('fingers');
+      expect(prop.sessions[0].gearMode).toBe('equipment');
+      expect(prop.sessions[0].equipmentIds).toEqual(['bm2000', 'band']);
+      expect(prop.sessions[0].equipmentLabel).toBe('bm2000, band');
+      expect(Array.isArray(prop.sessions[0].blocks)).toBe(true);
+
+      const sharedCal = JSON.parse(storeMap.get(SHARED_CALENDAR_KEY)!);
+      const fwCal = sharedCal.sessions.find((x: any) => x.sport === 'fieldwork');
+      expect(fwCal.specSummary).toContain('bm2000, band');
+    } finally {
+      delete (globalThis as any).window;
+    }
+  });
 });
 
 function useSztabStoreSnapshotForTest() {

@@ -6,6 +6,7 @@ import type {
   SztabSession,
   TimeSlot,
 } from '../types/sztab.ts';
+import type { ParsedCalendarConstraints } from './calendarConstraints.ts';
 
 export const LUNCH_MIN_MINUTES = 45;
 export const LUNCH_MAX_MINUTES = 60;
@@ -372,27 +373,70 @@ export function enforcePlanConstraints(
   sessions: SztabSession[],
   config: OrchestrationConfig,
   busyBlocks: CalendarBusyBlock[] = [],
+  constraints?: ParsedCalendarConstraints,
 ): SztabSession[] {
   const availByDate = new Map(config.availability.map((a) => [a.date, a]));
   let accepted: SztabSession[] = [];
   const sportCounts: Record<SportId, number> = { biegatak: 0, fieldwork: 0, cruxlab: 0 };
 
-  for (const raw of sessions) {
+  // Compute effective per-sport caps honoring overrides, locked sessions, and enabled orderedTracks
+  const sportCaps: Record<SportId, number> = {
+    biegatak: config.sportDirectives.biegatak.maxSessionsPerWeek,
+    fieldwork: config.sportDirectives.fieldwork.maxSessionsPerWeek,
+    cruxlab: config.sportDirectives.cruxlab.maxSessionsPerWeek,
+  };
+  for (const sport of ['biegatak', 'fieldwork', 'cruxlab'] as SportId[]) {
+    const dir = config.sportDirectives[sport];
+    const override = constraints?.sportCountOverrides?.[sport];
+    if (typeof override === 'number') {
+      sportCaps[sport] = override;
+    } else {
+      const lockedCount = sessions.filter((s) => s.sport === sport && s.lockedByInstruction).length;
+      const trackSum = (config.orderedTracks ?? [])
+        .filter((t) => t.sport === sport && t.enabled)
+        .reduce((sum, t) => sum + t.targetSessionsPerWeek, 0);
+      sportCaps[sport] = Math.max(dir.maxSessionsPerWeek, lockedCount, trackSum);
+    }
+  }
+
+  const orderedSessions = [
+    ...sessions.filter((s) => s.lockedByInstruction),
+    ...sessions.filter((s) => !s.lockedByInstruction),
+  ];
+
+  for (const raw of orderedSessions) {
     const dir = config.sportDirectives[raw.sport];
     if (!dir || !dir.included || dir.priorityTier === 'excluded') continue;
-    if (dir.maxSessionsPerWeek <= 0 || dir.maxHoursPerWeek <= 0) continue;
-    if (sportCounts[raw.sport] >= dir.maxSessionsPerWeek) continue;
+    const cap = sportCaps[raw.sport];
+    if (cap <= 0 || dir.maxHoursPerWeek <= 0) continue;
+    if (sportCounts[raw.sport] >= cap) continue;
 
     let desiredDuration = Math.max(25, Math.round(raw.durationMin / 5) * 5);
+    const dateCap = constraints?.maxDurationByDate?.get(raw.date);
+    const sportCap = constraints?.maxDurationBySport?.[raw.sport];
+    const avail = availByDate.get(raw.date);
+    const isWeekday = avail ? !avail.anytime : false;
+    const wdCap = isWeekday ? constraints?.weekdayMaxDurationMin : undefined;
+    for (const c of [dateCap, sportCap, wdCap]) {
+      if (typeof c === 'number' && c > 0) desiredDuration = Math.min(desiredDuration, c);
+    }
+
     const dayAvail = availByDate.get(raw.date);
     const daySessions = accepted.filter((s) => s.date === raw.date);
-    const openSlots = getOpenSlotsForDay(dayAvail);
+    const blockedDaySlots = constraints?.blockedDaySlots?.get(raw.date);
+    const openSlots = getOpenSlotsForDay(dayAvail).filter((sl) => !blockedDaySlots?.has(sl));
     const maxPerDay = config.doubleDayAllowed ? 2 : 1;
+
+    const isDateBlocked =
+      !raw.lockedByInstruction &&
+      (Boolean(constraints?.blockedDates?.has(raw.date)) ||
+        Boolean(constraints?.blockedSportDates?.get(raw.sport)?.has(raw.date)));
 
     const canKeepDate =
       Boolean(dayAvail) &&
+      !isDateBlocked &&
       openSlots.length > 0 &&
-      daySessions.length < maxPerDay;
+      (raw.lockedByInstruction || daySessions.length < maxPerDay);
 
     let finalDate = raw.date;
     let finalSlot: TimeSlot = raw.slot;
@@ -400,8 +444,10 @@ export function enforcePlanConstraints(
 
     if (canKeepDate && dayAvail) {
       const slotTaken =
-        finalSlot !== 'anytime' && daySessions.some((s) => s.slot === finalSlot);
-      if (!openSlots.includes(finalSlot) || slotTaken) {
+        !raw.lockedByInstruction &&
+        finalSlot !== 'anytime' &&
+        daySessions.some((s) => s.slot === finalSlot);
+      if ((!openSlots.includes(finalSlot) || slotTaken) && !raw.lockedByInstruction) {
         const alt = openSlots.find(
           (sl) => sl === 'anytime' || !daySessions.some((s) => s.slot === sl),
         );
@@ -415,11 +461,16 @@ export function enforcePlanConstraints(
       }
       finalStart = normalizeStartTimeForSlot(finalSlot, raw.startTime, daySessions);
     } else {
+      const avoidDates = new Set<string>([
+        ...(constraints?.blockedDates ?? []),
+        ...(constraints?.blockedSportDates?.get(raw.sport) ?? []),
+      ]);
       const preferredIdx = config.availability.findIndex((a) => a.date === raw.date);
       const placement = findBestPlacement(config, accepted, busyBlocks, {
         preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 3, 5, 0, 2, 4, 6],
         preferredSlots: [raw.slot],
         desiredDurationMin: desiredDuration,
+        avoidDates,
         avoidSameSportOnDay: raw.sport,
       });
       if (!placement) continue;
@@ -444,9 +495,25 @@ export function enforcePlanConstraints(
     sportCounts[raw.sport] += 1;
   }
 
+  const hasDurationCaps = Boolean(
+    constraints &&
+      (constraints.maxDurationByDate.size > 0 ||
+        Object.keys(constraints.maxDurationBySport).length > 0 ||
+        constraints.weekdayMaxDurationMin !== undefined),
+  );
+  const hasPinnedDuration = accepted.some((s) => s.lockedByInstruction);
+
   for (const sport of ['biegatak', 'fieldwork', 'cruxlab'] as SportId[]) {
     const dir = config.sportDirectives[sport];
-    if (dir.included && dir.priorityTier !== 'excluded' && dir.maxHoursPerWeek > 0) {
+    const hasCountOverride = typeof constraints?.sportCountOverrides?.[sport] === 'number';
+    if (
+      dir.included &&
+      dir.priorityTier !== 'excluded' &&
+      dir.maxHoursPerWeek > 0 &&
+      !hasCountOverride &&
+      !hasDurationCaps &&
+      !hasPinnedDuration
+    ) {
       accepted = rebalanceSportTargetVolume(accepted, sport, dir.maxHoursPerWeek);
     }
   }

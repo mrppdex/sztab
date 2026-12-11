@@ -640,12 +640,20 @@ export function buildFieldworkOrchestratedSchedule(state: SztabPersistedState) {
           : isUpper
             ? 'cali'
             : 'cali');
+    const effortId =
+      s.intensity === 'high' || s.intensity === 'max'
+        ? 'hard'
+        : s.intensity === 'low'
+          ? 'easy'
+          : 'moderate';
     schedule[s.date] = {
       id: `sztab-fw-${s.date}`,
       date: s.date,
       planId,
-      variantId: s.durationMin <= 35 ? 'express' : 'classic',
-      effortId: s.intensity === 'high' || s.intensity === 'max' ? 'hard' : 'standard',
+      ...(s.fieldworkClimbFocus ? { climbFocus: s.fieldworkClimbFocus } : {}),
+      ...(s.trackId ? { trackId: s.trackId } : {}),
+      variantId: 'classic',
+      effortId,
       minutes: Math.max(15, Math.min(90, Math.round(s.durationMin))),
       title: s.title,
       focus: state.config.fieldworkSubFocus,
@@ -656,8 +664,13 @@ export function buildFieldworkOrchestratedSchedule(state: SztabPersistedState) {
       capLowerEccentric:
         state.config.sportDirectives.biegatak.included &&
         state.config.sportDirectives.biegatak.priorityTier === 'primary_peak',
+      ...(s.fieldworkGearMode ? { gearMode: s.fieldworkGearMode } : {}),
+      ...(Array.isArray(s.fieldworkEquipmentIds) ? { equipmentIds: s.fieldworkEquipmentIds } : {}),
+      ...(s.fieldworkEquipmentLabel ? { equipmentLabel: s.fieldworkEquipmentLabel } : {}),
+      ...(s.fieldworkEquipmentRationale ? { equipmentRationale: s.fieldworkEquipmentRationale } : {}),
       ...(Array.isArray(s.exercises) ? { exercises: s.exercises } : {}),
       ...(Array.isArray(s.exerciseIds) ? { exerciseIds: s.exerciseIds } : {}),
+      ...(Array.isArray(s.fieldworkBlocks) ? { blocks: s.fieldworkBlocks } : {}),
     };
   }
   return schedule;
@@ -763,9 +776,11 @@ export function buildSharedCalendarSnapshot(
         : s.fieldworkPlanId || s.category;
     const specSummary = s.targetPace
       ? `${s.distanceKm ? `${s.distanceKm}km · ` : ''}${s.targetPace}`
-      : s.exercises?.length
-        ? s.exercises.slice(0, 2).join(', ')
-        : s.subtitle || s.category;
+      : s.sport === 'fieldwork' && s.fieldworkEquipmentLabel
+        ? `${s.fieldworkEquipmentLabel}${s.exercises?.length ? ` · ${s.exercises.slice(0, 2).join(', ')}` : ''}`
+        : s.exercises?.length
+          ? s.exercises.slice(0, 2).join(', ')
+          : s.subtitle || s.category;
     return {
       id: s.id,
       ...(s.proposalId || proposalId ? { proposalId: s.proposalId || proposalId } : {}),
@@ -883,17 +898,26 @@ export function writeCrossAppLocalMirrors(
         sessions: runSessions,
       }),
     );
+    const fwSchedule = buildFieldworkOrchestratedSchedule(state);
+    const fwSessionsList = Object.values(fwSchedule);
+    const fwRationale =
+      state.config.directorPrompt?.trim() ||
+      `SZTAB orchestrated ${fwSessionsList.length} Fieldwork session(s).`;
+
     window.localStorage.setItem(
       FIELDWORK_MIRROR_KEY,
       JSON.stringify({
         orchestratedBy: 'sztab',
         proposalId,
+        status: 'pending',
         acceptanceStatus: 'pending',
         weekStartIso: state.config.weekStartIso,
         subFocus: state.config.fieldworkSubFocus,
         priorityTier: state.config.sportDirectives.fieldwork.priorityTier,
+        rationale: fwRationale,
         syncedAt: approvedAt,
-        schedule: strengthSessions,
+        sessions: fwSessionsList,
+        schedule: fwSchedule,
       }),
     );
     window.localStorage.setItem(
@@ -935,7 +959,11 @@ export function writeCrossAppLocalMirrors(
           proposalId,
           weekStartIso: state.config.weekStartIso,
           pushedAt: approvedAt,
-          schedule: buildFieldworkOrchestratedSchedule(state),
+          status: 'pending',
+          acceptanceStatus: 'pending',
+          rationale: fwRationale,
+          sessions: fwSessionsList,
+          schedule: fwSchedule,
           decisions: fwDecisions,
         };
         window.localStorage.setItem(FIELDWORK_ADAPTIVE_KEY, JSON.stringify(fwState));
@@ -1429,21 +1457,32 @@ async function pushApprovedPlanToSiblingAppsCloud(
         },
       },
     })),
-    patchRemoteAppState('fieldwork', (remoteState) => ({
-      ...remoteState,
-      app: 'fieldwork',
-      updatedAt: nowMs,
-      adaptive: {
-        ...(remoteState.adaptive || { version: 2 }),
-        pendingSztabProposal: {
-          proposalId,
-          weekStartIso: state.config.weekStartIso,
-          pushedAt: nowIso,
-          schedule: buildFieldworkOrchestratedSchedule(state),
-          decisions: fwDecisions,
+    patchRemoteAppState('fieldwork', (remoteState) => {
+      const fwSchedule = buildFieldworkOrchestratedSchedule(state);
+      const fwSessionsList = Object.values(fwSchedule);
+      const fwRationale =
+        state.config.directorPrompt?.trim() ||
+        `SZTAB orchestrated ${fwSessionsList.length} Fieldwork session(s).`;
+      return {
+        ...remoteState,
+        app: 'fieldwork',
+        updatedAt: nowMs,
+        adaptive: {
+          ...(remoteState.adaptive || { version: 2 }),
+          pendingSztabProposal: {
+            proposalId,
+            weekStartIso: state.config.weekStartIso,
+            pushedAt: nowIso,
+            status: 'pending',
+            acceptanceStatus: 'pending',
+            rationale: fwRationale,
+            sessions: fwSessionsList,
+            schedule: fwSchedule,
+            decisions: fwDecisions,
+          },
         },
-      },
-    })),
+      };
+    }),
     patchRemoteAppState('cruxlab', (remoteState) => {
       const cxSessions = buildCruxlabWeekSessions(state).map((cs) => ({
         ...cs,
@@ -2160,6 +2199,21 @@ export async function syncCrossCoachMemories(
         m.createdAt,
       );
     }
+  }
+  if (Array.isArray(btStore?.profile?.schedule?.restDays) && btStore.profile.schedule.restDays.length > 0) {
+    pushHarvested(
+      'biegatak',
+      'schedule',
+      `Running rest days: ${btStore.profile.schedule.restDays.join(', ')}.`,
+      'bt-rest-days',
+    );
+  }
+  if (Array.isArray(btStore?.profile?.schedule?.standingRules)) {
+    btStore.profile.schedule.standingRules.forEach((rule: unknown, idx: number) => {
+      if (typeof rule === 'string' && rule.trim()) {
+        pushHarvested('biegatak', 'schedule', rule.trim(), `bt-standing-rule-${idx}`);
+      }
+    });
   }
   const phys = btStore?.profile?.physiology;
   if (phys && (phys.lthr || phys.thresholdPaceMps || btStore?.profile?.vdot)) {
