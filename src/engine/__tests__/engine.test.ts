@@ -283,5 +283,21 @@ describe('load forecast, rebalancer, whatIf, reporting & exporters', () => {
     const singleCfg = { ...tripleCfg, maxSessionsPerDay: 1 as const, doubleDayAllowed: false };
     const kept1 = enforcePlanConstraints(satSessions, singleCfg, []);
     expect(kept1.filter((s) => s.date === '2026-12-12')).toHaveLength(1);
+
+    // enforcePlanConstraints caps biegatak to dir.maxSessionsPerWeek even if orderedTracks has higher target
+    const cappedRunCfg = {
+      ...tripleCfg,
+      sportDirectives: {
+        ...tripleCfg.sportDirectives,
+        biegatak: { ...tripleCfg.sportDirectives.biegatak, maxSessionsPerWeek: 2 },
+      },
+      orderedTracks: [
+        { trackId: 'running' as const, sport: 'biegatak' as const, enabled: true, rank: 1, targetSessionsPerWeek: 6, maxHoursPerWeek: 5 },
+      ],
+    };
+    const manyRuns = [0, 1, 2, 3].map((i) =>
+      makeSession({ id: `run-${i}`, sport: 'biegatak', date: `2026-12-0${7 + i}`, slot: 'lunch' }),
+    );
+    expect(enforcePlanConstraints(manyRuns, cappedRunCfg, [])).toHaveLength(2);
   });
 });

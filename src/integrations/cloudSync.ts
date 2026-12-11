@@ -836,18 +836,75 @@ export function writeSharedCalendarSnapshot(
   return snap;
 }
 
+export function normalizeMemoryFactKey(fact: string): string {
+  return String(fact || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export function isDirectorOwnedMemory(item: Partial<DirectorMemoryItem> | null | undefined): boolean {
+  if (!item || typeof item !== 'object') return false;
+  if (item.source !== 'athlete' && item.source !== 'director') return false;
+  const ext = typeof item.externalKey === 'string' ? item.externalKey.trim() : '';
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  const badExtPrefixes = ['bt-', 'fw-', 'cx-', 'peer-', 'shared-mem-'];
+  if (ext && badExtPrefixes.some((p) => ext.startsWith(p))) return false;
+  const badIdPrefixes = ['mem-bt-', 'mem-fw-', 'mem-cx-', 'mem-peer-', 'mem-shared-mem-'];
+  if (id && badIdPrefixes.some((p) => id.startsWith(p))) return false;
+  return true;
+}
+
 export function writeSharedMemoriesMirror(memories: DirectorMemoryItem[]): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const payload: SharedConfirmedMemory[] = memories.map((m) => ({
-      id: m.id,
-      source: m.source,
-      category: m.category,
-      fact: m.fact,
-      createdAt: m.createdAt,
-      updatedAt: m.updatedAt,
-    }));
-    window.localStorage.setItem(SHARED_MEMORIES_KEY, JSON.stringify(payload));
+    let existingOther: SharedConfirmedMemory[] = [];
+    try {
+      const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) {
+        existingOther = parsed.filter((m: any) => {
+          if (!m || typeof m.fact !== 'string' || !m.fact.trim()) return false;
+          const id = typeof m.id === 'string' ? m.id : '';
+          if (
+            id.startsWith('mem-shared-mem-') ||
+            id.startsWith('mem-cx-') ||
+            id.startsWith('mem-fw-') ||
+            id.startsWith('mem-bt-') ||
+            id.startsWith('mem-peer-')
+          ) {
+            return false;
+          }
+          return m.source !== 'athlete' && m.source !== 'director';
+        });
+      }
+    } catch {
+      existingOther = [];
+    }
+
+    const directorOwned = mergeDirectorMemoryBanks(memories, [], {});
+    const combined: SharedConfirmedMemory[] = [
+      ...directorOwned.map((m) => ({
+        id: m.id,
+        source: m.source,
+        category: m.category,
+        fact: m.fact,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt,
+      })),
+      ...existingOther,
+    ];
+
+    const deduped: SharedConfirmedMemory[] = [];
+    const seenFacts = new Set<string>();
+    for (const item of combined) {
+      const factKey = normalizeMemoryFactKey(item.fact);
+      if (!factKey || seenFacts.has(factKey)) continue;
+      seenFacts.add(factKey);
+      deduped.push(item);
+    }
+
+    window.localStorage.setItem(SHARED_MEMORIES_KEY, JSON.stringify(deduped));
   } catch {
     // Ignore storage errors
   }
@@ -1092,14 +1149,14 @@ function normalizeDeletedMemoryIds(raw: unknown): Record<string, number> {
 
 function normalizeDirectorMemories(raw: unknown): DirectorMemoryItem[] {
   if (!Array.isArray(raw)) return [];
-  const out: DirectorMemoryItem[] = [];
-  const seen = new Set<string>();
+  const byFact = new Map<string, DirectorMemoryItem>();
+  const seenKeys = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const fact = typeof obj.fact === 'string' ? obj.fact.trim() : '';
     if (!fact) continue;
-    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `mem-${out.length + 1}`;
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `mem-${byFact.size + 1}`;
     const source: DirectorMemorySource = VALID_MEM_SOURCES.has(obj.source as DirectorMemorySource)
       ? (obj.source as DirectorMemorySource)
       : 'director';
@@ -1110,11 +1167,8 @@ function normalizeDirectorMemories(raw: unknown): DirectorMemoryItem[] {
       typeof obj.externalKey === 'string' && obj.externalKey.trim()
         ? obj.externalKey.trim()
         : undefined;
-    const dedupeKey = externalKey || `${source}:${fact.toLowerCase()}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
     const nowIso = new Date().toISOString();
-    out.push({
+    const candidate: DirectorMemoryItem = {
       id,
       source,
       category,
@@ -1123,9 +1177,25 @@ function normalizeDirectorMemories(raw: unknown): DirectorMemoryItem[] {
       createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : nowIso,
       updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : nowIso,
       ...(externalKey ? { externalKey } : {}),
-    });
+    };
+    if (!isDirectorOwnedMemory(candidate)) continue;
+
+    const keyId = externalKey || id;
+    if (seenKeys.has(keyId)) continue;
+    seenKeys.add(keyId);
+
+    const factKey = normalizeMemoryFactKey(fact);
+    const prev = byFact.get(factKey);
+    if (!prev) {
+      byFact.set(factKey, candidate);
+    } else {
+      const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+      const candTs = Date.parse(candidate.updatedAt || candidate.createdAt || '') || 0;
+      const winner = candTs >= prevTs ? candidate : prev;
+      byFact.set(factKey, { ...winner, pinned: Boolean(prev.pinned || candidate.pinned) });
+    }
   }
-  return out;
+  return Array.from(byFact.values());
 }
 
 function mergeDeletedMemoryIds(
@@ -1145,11 +1215,13 @@ export function mergeDirectorMemoryBanks(
   deletedIds: Record<string, number> = {},
 ): DirectorMemoryItem[] {
   const byKey = new Map<string, DirectorMemoryItem>();
+  const byFact = new Map<string, DirectorMemoryItem>();
 
   for (const item of [
     ...normalizeDirectorMemories(remoteList),
     ...normalizeDirectorMemories(localList),
   ]) {
+    if (!isDirectorOwnedMemory(item)) continue;
     const tombstoneTs = Math.max(
       deletedIds[item.id] ?? 0,
       item.externalKey ? deletedIds[item.externalKey] ?? 0 : 0,
@@ -1158,16 +1230,27 @@ export function mergeDirectorMemoryBanks(
     if (tombstoneTs > 0 && tombstoneTs >= itemTs) continue;
 
     const key = item.externalKey || item.id;
-    const prev = byKey.get(key);
+    const factKey = normalizeMemoryFactKey(item.fact);
+    const prevByKey = byKey.get(key);
+    const prevByFact = byFact.get(factKey);
+    const prev = prevByKey ?? prevByFact;
     if (!prev) {
       byKey.set(key, item);
+      byFact.set(factKey, item);
       continue;
     }
     const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
-    byKey.set(key, itemTs >= prevTs ? item : prev);
+    const winner = itemTs >= prevTs ? item : prev;
+    const merged: DirectorMemoryItem = {
+      ...winner,
+      pinned: Boolean(prev.pinned || item.pinned),
+    };
+    byKey.set(prev.externalKey || prev.id, merged);
+    byKey.set(key, merged);
+    byFact.set(factKey, merged);
   }
 
-  return Array.from(byKey.values()).slice(0, 120);
+  return Array.from(new Set(byFact.values())).slice(0, 120);
 }
 
 export function mergeSztabStates(
@@ -2110,290 +2193,14 @@ export async function loadIntervalsPlannedEvents(
   return cached;
 }
 
-function mapPeerNoteCategory(cat?: string): DirectorMemoryCategory {
-  if (cat === 'injury_caution') return 'injury';
-  if (cat === 'schedule_conflict') return 'schedule';
-  if (cat === 'goal_alignment') return 'goal';
-  return 'coach_note';
-}
-
-function mapBiegatakMemoryCategory(cat?: string): DirectorMemoryCategory {
-  if (cat === 'injury' || cat === 'caution') return 'injury';
-  if (cat === 'physiology' || cat === 'hr' || cat === 'pace') return 'physiology';
-  if (cat === 'preference') return 'preference';
-  if (cat === 'goal') return 'goal';
-  if (cat === 'gear' || cat === 'shoe') return 'equipment';
-  return 'coach_note';
-}
-
 export async function syncCrossCoachMemories(
   existingMemories: DirectorMemoryItem[] = [],
   deletedMemoryIds: Record<string, number> = {},
-  fetchImpl: typeof fetch = fetch,
+  _fetchImpl: typeof fetch = fetch,
 ): Promise<{ memories: DirectorMemoryItem[]; addedCount: number }> {
-  const harvested: DirectorMemoryItem[] = [];
-  const nowIso = new Date().toISOString();
-
-  const pushHarvested = (
-    source: DirectorMemorySource,
-    category: DirectorMemoryCategory,
-    fact: string,
-    externalKey: string,
-    createdAt?: string,
-  ) => {
-    const trimmed = fact.trim();
-    if (!trimmed) return;
-    const tombstone = deletedMemoryIds[externalKey] ?? 0;
-    const itemTs = Date.parse(createdAt || nowIso) || Date.now();
-    if (tombstone > 0 && tombstone >= itemTs) return;
-    harvested.push({
-      id: `mem-${externalKey}`,
-      source,
-      category,
-      fact: trimmed,
-      pinned: false,
-      createdAt: createdAt || nowIso,
-      updatedAt: createdAt || nowIso,
-      externalKey,
-    });
-  };
-
-  let btStore: any = null;
-  let fwAdaptive: any = null;
-  let fwCheckin: any = null;
-  let cxStore: any = null;
-  let sharedMemories: any[] = [];
-
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      const raw = window.localStorage.getItem(BIEGATAK_COACH_STORE_KEY);
-      if (raw) btStore = JSON.parse(raw);
-    } catch {
-      // Ignore parse errors
-    }
-    try {
-      const raw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
-      if (raw) fwAdaptive = JSON.parse(raw);
-    } catch {
-      // Ignore parse errors
-    }
-    try {
-      const raw = window.localStorage.getItem('fieldwork.checkin');
-      if (raw) fwCheckin = JSON.parse(raw);
-    } catch {
-      // Ignore parse errors
-    }
-    try {
-      const raw = window.localStorage.getItem(CRUXLAB_STORE_KEY);
-      if (raw) cxStore = JSON.parse(raw);
-    } catch {
-      // Ignore parse errors
-    }
-    try {
-      const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) sharedMemories = parsed;
-      }
-    } catch {
-      // Ignore parse errors
-    }
-  }
-
-  // Best-effort cloud fetch to enrich / override stale local caches when signed in
-  const [btCloud, fwCloud, cxCloud, ctxCloud] = await Promise.all([
-    fetchImpl('/api/sync/state/biegatak', { method: 'GET', credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null),
-    fetchImpl('/api/sync/state/fieldwork', { method: 'GET', credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null),
-    fetchImpl('/api/sync/state/cruxlab', { method: 'GET', credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null),
-    fetchImpl('/api/coach/context?app=sztab&days=14', { method: 'GET', credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null),
-  ]);
-
-  if (btCloud?.state?.coachStore) btStore = btCloud.state.coachStore;
-  if (fwCloud?.state?.adaptive) fwAdaptive = fwCloud.state.adaptive;
-  if (fwCloud?.state?.checkin) fwCheckin = fwCloud.state.checkin;
-  if (cxCloud?.state && typeof cxCloud.state === 'object') cxStore = cxCloud.state;
-
-  // 1. BiegaTak Coach memories + physiology
-  if (Array.isArray(btStore?.memories)) {
-    for (const m of btStore.memories) {
-      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
-      const key = m.id ? `bt-mem-${m.id}` : `bt-mem-${m.fact.trim().slice(0, 32)}`;
-      pushHarvested(
-        'biegatak',
-        mapBiegatakMemoryCategory(m.category),
-        m.fact.trim(),
-        key,
-        m.createdAt,
-      );
-    }
-  }
-  if (Array.isArray(btStore?.profile?.schedule?.restDays) && btStore.profile.schedule.restDays.length > 0) {
-    pushHarvested(
-      'biegatak',
-      'schedule',
-      `Running rest days: ${btStore.profile.schedule.restDays.join(', ')}.`,
-      'bt-rest-days',
-    );
-  }
-  if (Array.isArray(btStore?.profile?.schedule?.standingRules)) {
-    btStore.profile.schedule.standingRules.forEach((rule: unknown, idx: number) => {
-      if (typeof rule === 'string' && rule.trim()) {
-        pushHarvested('biegatak', 'schedule', rule.trim(), `bt-standing-rule-${idx}`);
-      }
-    });
-  }
-  const phys = btStore?.profile?.physiology;
-  if (phys && (phys.lthr || phys.thresholdPaceMps || btStore?.profile?.vdot)) {
-    const thrSec = phys.thresholdPaceMps ? Math.round(1000 / Number(phys.thresholdPaceMps)) : null;
-    const thrFmt = thrSec
-      ? `${Math.floor(thrSec / 60)}:${String(thrSec % 60).padStart(2, '0')}/km`
-      : null;
-    const parts = [
-      btStore?.profile?.vdot ? `VDOT ${btStore.profile.vdot}` : null,
-      phys.lthr ? `LTHR ${phys.lthr} bpm` : null,
-      phys.easyHrCapPctLthr ? `easy HR cap <=${phys.easyHrCapPctLthr}% LTHR` : null,
-      thrFmt ? `threshold pace ${thrFmt}` : null,
-    ].filter(Boolean);
-    if (parts.length > 0) {
-      pushHarvested('biegatak', 'physiology', `Running physiology: ${parts.join(', ')}.`, 'bt-physiology');
-    }
-  }
-
-  // 2. Fieldwork constraints, soreness & recent coach notes
-  const constraints = fwAdaptive?.profile?.constraints;
-  if (Array.isArray(constraints) && constraints.length > 0) {
-    pushHarvested(
-      'fieldwork',
-      'injury',
-      `Fieldwork protected body-zone constraints: ${constraints.join(', ')}.`,
-      'fw-constraints',
-    );
-  }
-  if (fwCheckin?.soreness && typeof fwCheckin.soreness === 'object') {
-    const sore = Object.entries(fwCheckin.soreness as Record<string, unknown>)
-      .filter(([, lvl]) => Number(lvl) >= 2)
-      .map(([zone, lvl]) => `${zone} (${lvl}/3)`);
-    if (sore.length > 0) {
-      pushHarvested(
-        'fieldwork',
-        'injury',
-        `Recent Fieldwork soreness check-in: ${sore.join(', ')}.`,
-        'fw-soreness',
-      );
-    }
-  }
-  if (Array.isArray(fwAdaptive?.coachMemories)) {
-    for (const m of fwAdaptive.coachMemories) {
-      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
-      const key = m.id ? `fw-mem-${m.id}` : `fw-mem-${m.fact.trim().slice(0, 32)}`;
-      pushHarvested(
-        'fieldwork',
-        mapBiegatakMemoryCategory(m.category),
-        m.fact.trim(),
-        key,
-        m.createdAt,
-      );
-    }
-  }
-
-  // 3. CruxLab athlete injury notes, equipment, readiness & coach notes
-  if (typeof cxStore?.athlete?.injuryNotes === 'string' && cxStore.athlete.injuryNotes.trim()) {
-    pushHarvested(
-      'cruxlab',
-      'injury',
-      `Climbing injury / pulley note: ${cxStore.athlete.injuryNotes.trim()}`,
-      'cx-injury',
-    );
-  }
-  if (cxStore?.athlete) {
-    const eq = Array.isArray(cxStore.athlete.equipmentAccess)
-      ? cxStore.athlete.equipmentAccess.join(', ')
-      : '';
-    const disc = cxStore.athlete.primaryDiscipline || '';
-    if (eq || disc) {
-      pushHarvested(
-        'cruxlab',
-        'equipment',
-        `Climbing profile: ${[disc ? `discipline ${disc}` : '', eq ? `equipment: ${eq}` : ''].filter(Boolean).join('; ')}.`,
-        'cx-profile',
-      );
-    }
-  }
-  if (Array.isArray(cxStore?.readinessLogs) && cxStore.readinessLogs.length > 0) {
-    const latest = cxStore.readinessLogs[cxStore.readinessLogs.length - 1];
-    if (latest && (latest.readinessZone === 'amber' || latest.readinessZone === 'red')) {
-      pushHarvested(
-        'cruxlab',
-        'injury',
-        `CruxLab readiness ${String(latest.readinessZone).toUpperCase()} (${latest.score ?? '—'}/100, finger stiffness ${latest.fingerStiffness ?? '—'}/5).`,
-        `cx-readiness-${latest.date || 'latest'}`,
-      );
-    }
-  }
-  if (Array.isArray(cxStore?.coachMemories)) {
-    for (const m of cxStore.coachMemories) {
-      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
-      const key = m.id ? `cx-mem-${m.id}` : `cx-mem-${m.fact.trim().slice(0, 32)}`;
-      pushHarvested(
-        'cruxlab',
-        mapBiegatakMemoryCategory(m.category),
-        m.fact.trim(),
-        key,
-        m.createdAt,
-      );
-    }
-  }
-
-  // 3b. Confirmed cross-app shared memories mirror (paweldos.sharedMemories.v1)
-  for (const m of sharedMemories) {
-    if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
-    const src = String(m.source || '').toLowerCase();
-    const mappedSource: DirectorMemorySource =
-      src === 'biegatak' || src === 'fieldwork' || src === 'cruxlab' || src === 'athlete' || src === 'director'
-        ? (src as DirectorMemorySource)
-        : 'director';
-    const key = m.id ? `shared-mem-${m.id}` : `shared-mem-${m.fact.trim().slice(0, 32)}`;
-    pushHarvested(
-      mappedSource,
-      mapBiegatakMemoryCategory(m.category),
-      m.fact.trim(),
-      key,
-      m.createdAt,
-    );
-  }
-
-  // 4. Cross-app peer notes targeted at SZTAB
-  if (Array.isArray(ctxCloud?.activePeerNotes)) {
-    for (const note of ctxCloud.activePeerNotes) {
-      if (!note || typeof note.message !== 'string' || !note.message.trim()) continue;
-      const fromApp = String(note.from_app || '').toLowerCase();
-      const src: DirectorMemorySource =
-        fromApp === 'biegatak' || fromApp === 'fieldwork' || fromApp === 'cruxlab'
-          ? fromApp
-          : 'director';
-      pushHarvested(
-        src,
-        mapPeerNoteCategory(note.category),
-        note.message.trim(),
-        `peer-${note.id ?? note.dedupe_key ?? note.message.slice(0, 24)}`,
-        note.created_at,
-      );
-    }
-  }
-
-  const prevCount = normalizeDirectorMemories(existingMemories).length;
-  const merged = mergeDirectorMemoryBanks(existingMemories, harvested, deletedMemoryIds);
   return {
-    memories: merged,
-    addedCount: Math.max(0, merged.length - prevCount),
+    memories: mergeDirectorMemoryBanks(existingMemories, [], deletedMemoryIds),
+    addedCount: 0,
   };
 }
 

@@ -28,7 +28,12 @@ import type {
   TrainingTrackConfig,
   TrainingTrackId,
 } from '../types/sztab.ts';
-import { proposeBiegatakSessions } from './biegatakAdapter.ts';
+import {
+  enforceBiegatakWeeklyVolumeCap,
+  loadBiegatakMemoryAndProfile,
+  proposeBiegatakSessions,
+  type BiegatakCoachProfile,
+} from './biegatakAdapter.ts';
 import { proposeCruxlabSessions } from './cruxlabAdapter.ts';
 import { proposeFieldworkSessions } from './fieldworkAdapter.ts';
 
@@ -455,7 +460,27 @@ export function enforceCalendarConstraintsOnDirectives(
     }
   }
 
-  // 3. Enforce trackCountOverrides & sportCountOverrides (keep locked directives first)
+  // 3. Enforce trackCountOverrides, sportCountOverrides, and configured maxSessionsPerWeek
+  // Never allow two running directives on the same date unless explicitly pinned.
+  const seenRunDates = new Set<string>();
+  const dedupedRunWorking: SlotDirective[] = [];
+  const lockedRunsFirst = [
+    ...working.filter((d) => d.sport === 'biegatak' && d.lockedByInstruction),
+    ...working.filter((d) => d.sport === 'biegatak' && !d.lockedByInstruction),
+  ];
+  const keptRunIds = new Set<string>();
+  for (const d of lockedRunsFirst) {
+    if (seenRunDates.has(d.date) && !d.lockedByInstruction) continue;
+    seenRunDates.add(d.date);
+    keptRunIds.add(d.id);
+  }
+  for (const d of working) {
+    if (d.sport !== 'biegatak' || keptRunIds.has(d.id)) {
+      dedupedRunWorking.push(d);
+    }
+  }
+  working = dedupedRunWorking;
+
   for (const [trackId, cap] of Object.entries(constraints.trackCountOverrides) as Array<[TrainingTrackId, number]>) {
     if (typeof cap !== 'number') continue;
     const matching = working.filter((d) => d.trackId === trackId);
@@ -467,8 +492,15 @@ export function enforceCalendarConstraintsOnDirectives(
     }
   }
 
-  for (const [sport, cap] of Object.entries(constraints.sportCountOverrides) as Array<[SportId, number]>) {
-    if (typeof cap !== 'number') continue;
+  for (const sport of ['biegatak', 'fieldwork', 'cruxlab'] as SportId[]) {
+    const overrideCap = constraints.sportCountOverrides[sport];
+    const dirCap = config.sportDirectives[sport]?.maxSessionsPerWeek ?? 0;
+    const cap =
+      typeof overrideCap === 'number'
+        ? overrideCap
+        : sport === 'fieldwork'
+          ? Math.max(dirCap, working.filter((d) => d.sport === 'fieldwork' && d.lockedByInstruction).length)
+          : dirCap;
     const matching = working.filter((d) => d.sport === sport);
     if (matching.length > cap) {
       const locked = matching.filter((d) => d.lockedByInstruction);
@@ -532,6 +564,7 @@ export async function callDirectorPass1Ai(
   revisionContext?: {
     previousProposedSessions?: SztabSession[];
     revisionFeedback?: string;
+    biegatakProfile?: BiegatakCoachProfile;
   },
 ): Promise<Pass1AiResult> {
   const t0 = Date.now();
@@ -554,7 +587,7 @@ Strict priority order:
 2. Athlete Brief (directorPrompt)
 3. Director Memory Bank (all active facts across coaches)
 4. Ordered Tracks & Availability
-Enforce 48h spacing between fingerboard + wall_climbing, 36-48h spacing between key running and runner_strength, and NEVER schedule on blockedDates.
+Enforce 48h spacing between fingerboard + wall_climbing, 36-48h spacing between key running and runner_strength, NEVER schedule on blockedDates, and NEVER exceed maxSessionsPerWeek or biegatakLimits.maxRunsPerWeek.
 Return ONLY JSON:
 {
   "summary": "1-2 concise sentences",
@@ -576,9 +609,22 @@ Return ONLY JSON:
   ]
 }`;
 
+  const btProfile = revisionContext?.biegatakProfile;
+  const maxRunsPerWeek =
+    constraints.sportCountOverrides.biegatak ??
+    Math.min(
+      config.sportDirectives.biegatak.maxSessionsPerWeek,
+      btProfile?.schedule?.runsPerWeek ?? 99,
+    );
   const user = JSON.stringify({
     weekStartIso: config.weekStartIso,
     maxSessionsPerDay: resolveMaxSessionsPerDay(config),
+    biegatakLimits: {
+      maxRunsPerWeek,
+      weeklyKmCap: constraints.weeklyKmCapOverride ?? btProfile?.abilities?.weeklyKmCap,
+      maxLongRunKm: btProfile?.abilities?.maxLongRunKm,
+      restDays: btProfile?.schedule?.restDays,
+    },
     availability: config.availability,
     busyBlocks,
     orderedTracks: tracks,
@@ -977,7 +1023,7 @@ export async function runDirectorRoundTable(
     previousProposedSessions?: SztabSession[];
     revisionFeedback?: string;
     directorMemories?: DirectorMemoryItem[];
-    biegatakSchedule?: { restDays?: string[]; standingRules?: string[] } | null;
+    biegatakSchedule?: { restDays?: string[]; standingRules?: string[]; runsPerWeek?: number } | null;
   },
 ): Promise<OrchestrationProposal> {
   const now = () => new Date().toISOString();
@@ -989,14 +1035,32 @@ export async function runDirectorRoundTable(
     .slice(0, 6)
     .map((m) => `[${m.source}/${m.category}] ${m.fact}`);
 
+  const biegatakCtx = await loadBiegatakMemoryAndProfile(fetchImpl).catch(() => null);
+  const resolvedBiegatakSchedule =
+    options?.biegatakSchedule ??
+    (biegatakCtx?.profile?.schedule
+      ? {
+          restDays: biegatakCtx.profile.schedule.restDays,
+          standingRules: biegatakCtx.profile.schedule.standingRules,
+          runsPerWeek: biegatakCtx.profile.schedule.runsPerWeek,
+        }
+      : null);
+
   const revisionFeedback = options?.revisionFeedback?.trim() || '';
   const constraints = parseCalendarConstraints({
     config,
     revisionFeedback,
     directorMemories,
     previousProposedSessions: options?.previousProposedSessions,
-    biegatakSchedule: options?.biegatakSchedule,
+    biegatakSchedule: resolvedBiegatakSchedule,
   });
+
+  const effectiveRunningCap =
+    constraints.sportCountOverrides.biegatak ??
+    Math.min(
+      config.sportDirectives.biegatak.maxSessionsPerWeek,
+      biegatakCtx?.profile?.schedule?.runsPerWeek ?? 99,
+    );
 
   const combinedPrompt = [
     config.directorPrompt?.trim(),
@@ -1010,6 +1074,22 @@ export async function runDirectorRoundTable(
     constraints.maxSessionsPerDayOverride ?? resolveMaxSessionsPerDay(config);
   const effectiveConfig: OrchestrationConfig = {
     ...config,
+    sportDirectives: {
+      ...config.sportDirectives,
+      biegatak: {
+        ...config.sportDirectives.biegatak,
+        maxSessionsPerWeek: effectiveRunningCap,
+      },
+    },
+    ...(Array.isArray(config.orderedTracks)
+      ? {
+          orderedTracks: config.orderedTracks.map((t) =>
+            t.trackId === 'running'
+              ? { ...t, targetSessionsPerWeek: Math.min(t.targetSessionsPerWeek, effectiveRunningCap) }
+              : t,
+          ),
+        }
+      : {}),
     maxSessionsPerDay: effectiveMaxPerDay,
     doubleDayAllowed: effectiveMaxPerDay >= 2,
     ...(combinedPrompt ? { directorPrompt: combinedPrompt } : {}),
@@ -1071,6 +1151,7 @@ export async function runDirectorRoundTable(
       {
         previousProposedSessions: options?.previousProposedSessions,
         revisionFeedback: revisionFeedback || undefined,
+        biegatakProfile: biegatakCtx?.profile,
       },
     );
     pass1AiLatencyMs = pass1Ai.latencyMs;
@@ -1124,6 +1205,7 @@ export async function runDirectorRoundTable(
     fetchImpl,
     runningDirectives,
     directorMemories,
+    constraints.weeklyKmCapOverride,
   );
   trace.push({
     id: 'turn-1-biegatak',
@@ -1183,6 +1265,21 @@ export async function runDirectorRoundTable(
     busyBlocks,
     constraints,
   );
+
+  // Enforce BiegaTak weeklyKmCap & maxLongRunKm after enforcePlanConstraints so
+  // rebalanceSportTargetVolume can never push running km above the athlete's cap
+  if (biegatakCtx?.profile || constraints.weeklyKmCapOverride !== undefined) {
+    const btOnly = combined.filter((s) => s.sport === 'biegatak');
+    const others = combined.filter((s) => s.sport !== 'biegatak');
+    const cappedBt = enforceBiegatakWeeklyVolumeCap(
+      btOnly,
+      biegatakCtx?.profile ?? {
+        physiology: { lthr: 170, easyHrCapPctLthr: 86, thresholdPaceMps: 3.15 },
+      },
+      constraints.weeklyKmCapOverride,
+    );
+    combined = [...cappedBt.sessions, ...others];
+  }
 
   // Pass 3: Verify combined system loads and causal edges without mutating domain paces or exercises
   let edges = analyzeCausalEdges(combined);

@@ -12,8 +12,11 @@ import {
   createDemoSnapshotState,
   hydrateAcceptanceStatus,
   hydrateCloudSecrets,
+  isDirectorOwnedMemory,
   loadIntervalsPlannedEvents,
+  mergeDirectorMemoryBanks,
   mergeSztabStates,
+  normalizeMemoryFactKey,
   normalizeSztabState,
   pullSztabFromCloud,
   saveCloudSecrets,
@@ -21,6 +24,7 @@ import {
   syncCrossCoachMemories,
   syncSztabToCloud,
   writeCrossAppLocalMirrors,
+  writeSharedMemoriesMirror,
 } from '../cloudSync.ts';
 import {
   buildGCalEventBody,
@@ -663,87 +667,51 @@ describe('Cloud Sync API protocol', () => {
     remoteState.directorMemories = [
       {
         id: 'mem-remote-coach',
-        source: 'cruxlab',
+        source: 'cruxlab', // Non-director legacy entry -> purged
         category: 'injury',
         fact: 'Protect right A2 pulley for 10 days',
         createdAt: '2026-12-08T10:00:00.000Z',
         updatedAt: '2026-12-08T10:00:00.000Z',
       },
+      {
+        id: 'mem-director-1',
+        source: 'director',
+        category: 'preference',
+        fact: 'Prefer   easy runs   on Wednesday',
+        pinned: true,
+        createdAt: '2026-12-08T10:00:00.000Z',
+        updatedAt: '2026-12-08T10:00:00.000Z',
+      },
+      {
+        id: 'mem-director-dup',
+        source: 'athlete',
+        category: 'preference',
+        fact: 'prefer easy runs on wednesday', // Duplicate normalized fact -> deduped
+        createdAt: '2026-12-08T11:00:00.000Z',
+        updatedAt: '2026-12-08T11:00:00.000Z',
+      },
     ];
 
     const merged = mergeSztabStates(localState, remoteState);
     expect(merged.directorMemories?.some((m) => m.id === 'mem-athlete-1')).toBe(true);
-    expect(merged.directorMemories?.some((m) => m.id === 'mem-remote-coach')).toBe(true);
+    expect(merged.directorMemories?.some((m) => m.id === 'mem-remote-coach')).toBe(false);
     expect(merged.directorMemories?.some((m) => m.id === 'mem-deleted-remote')).toBe(false);
+    expect(
+      merged.directorMemories?.filter((m) => normalizeMemoryFactKey(m.fact) === 'prefer easy runs on wednesday'),
+    ).toHaveLength(1);
+    expect(
+      merged.directorMemories?.find((m) => normalizeMemoryFactKey(m.fact) === 'prefer easy runs on wednesday')?.pinned,
+    ).toBe(true);
 
-    // Harvest from all 3 coach cloud states + peer notes, skipping tombstoned externalKey
-    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
-      if (url === '/api/sync/state/biegatak') {
-        return {
-          ok: true,
-          json: async () => ({
-            state: {
-              coachStore: {
-                profile: { vdot: 51, physiology: { lthr: 170, easyHrCapPctLthr: 88, thresholdPaceMps: 3.9 } },
-                memories: [{ id: 101, category: 'injury', fact: 'Left Achilles tightness on cold mornings' }],
-              },
-            },
-          }),
-        };
-      }
-      if (url === '/api/sync/state/fieldwork') {
-        return {
-          ok: true,
-          json: async () => ({
-            state: {
-              adaptive: { profile: { constraints: ['left_achilles'] } },
-              coachHistory: [{ role: 'assistant', content: 'Keep soleus isometrics 3x45s on Tuesday.' }],
-            },
-          }),
-        };
-      }
-      if (url === '/api/sync/state/cruxlab') {
-        return {
-          ok: true,
-          json: async () => ({
-            state: {
-              athlete: { injuryNotes: 'Mild right ring-finger A2 pulley stiffness', equipmentAccess: ['hangboard'] },
-            },
-          }),
-        };
-      }
-      if (String(url).includes('/api/coach/context')) {
-        return {
-          ok: true,
-          json: async () => ({
-            activePeerNotes: [
-              { id: 'n1', from_app: 'biegatak', category: 'fatigue_warning', message: 'High 7d running strain — cap leg eccentrics.' },
-            ],
-          }),
-        };
-      }
-      return { ok: false, status: 404, json: async () => ({}) };
-    });
+    // isDirectorOwnedMemory rejects bt-/fw-/cx-/peer-/shared-mem- prefixes even if source is athlete/director
+    expect(isDirectorOwnedMemory({ id: 'mem-cx-injury', source: 'director', fact: 'x' })).toBe(false);
+    expect(isDirectorOwnedMemory({ id: 'mem-1', externalKey: 'bt-physiology', source: 'athlete', fact: 'x' })).toBe(false);
+    expect(isDirectorOwnedMemory({ id: 'mem-1', source: 'athlete', fact: 'x' })).toBe(true);
 
-    const synced = await syncCrossCoachMemories(
-      merged.directorMemories ?? [],
-      { 'bt-mem-101': Date.now() + 1000 },
-      mockFetch as unknown as typeof fetch,
-    );
-    expect(synced.memories.some((m) => m.externalKey === 'bt-mem-101')).toBe(false);
-    expect(synced.memories.some((m) => m.source === 'biegatak' && m.category === 'physiology')).toBe(true);
-    expect(synced.memories.some((m) => m.source === 'fieldwork' && m.category === 'injury')).toBe(true);
-    expect(synced.memories.some((m) => m.source === 'cruxlab' && m.category === 'injury')).toBe(true);
-    expect(synced.memories.some((m) => m.externalKey === 'peer-n1')).toBe(true);
-
-    // Re-running sync deduplicates cleanly with addedCount = 0
-    const resynced = await syncCrossCoachMemories(
-      synced.memories,
-      { 'bt-mem-101': Date.now() + 1000 },
-      mockFetch as unknown as typeof fetch,
-    );
-    expect(resynced.addedCount).toBe(0);
-    expect(resynced.memories.length).toBe(synced.memories.length);
+    // syncCrossCoachMemories does NOT harvest cross-app entries into SZTAB's Memory Bank
+    const synced = await syncCrossCoachMemories(merged.directorMemories ?? [], {});
+    expect(synced.addedCount).toBe(0);
+    expect(synced.memories.every((m) => isDirectorOwnedMemory(m))).toBe(true);
   });
 
   it('hydrates acceptance ledger from sibling pending proposals and plan_acceptance notes', async () => {
@@ -867,39 +835,21 @@ describe('Cloud Sync API protocol', () => {
       ).toBe(true);
       expect(storeMap.has(SHARED_MEMORIES_KEY)).toBe(true);
 
-      // syncCrossCoachMemories harvests confirmed coachMemories and ignores raw chat history
-      const mockFetch = vi.fn().mockImplementation(async (url: string) => {
-        if (url === '/api/sync/state/fieldwork') {
-          return {
-            ok: true,
-            json: async () => ({
-              state: {
-                coachHistory: [{ id: 'raw-1', role: 'assistant', content: 'Unconfirmed raw chat message should be ignored' }],
-                adaptive: {
-                  coachMemories: [{ id: 'fw-c1', category: 'injury', fact: 'Confirmed Fieldwork shoulder note' }],
-                },
-              },
-            }),
-          };
-        }
-        if (url === '/api/sync/state/cruxlab') {
-          return {
-            ok: true,
-            json: async () => ({
-              state: {
-                coachHistory: [{ id: 'raw-2', role: 'assistant', content: 'Unconfirmed CruxLab chat message should be ignored' }],
-                coachMemories: [{ id: 'cx-c1', category: 'equipment', fact: 'Confirmed CruxLab 20mm edge note' }],
-              },
-            }),
-          };
-        }
-        return { ok: false, status: 404, json: async () => ({}) };
-      });
-
-      const synced = await syncCrossCoachMemories([], {}, mockFetch as unknown as typeof fetch);
-      expect(synced.memories.some((m) => m.fact.includes('Confirmed Fieldwork shoulder note'))).toBe(true);
-      expect(synced.memories.some((m) => m.fact.includes('Confirmed CruxLab 20mm edge note'))).toBe(true);
-      expect(synced.memories.some((m) => m.fact.includes('Unconfirmed raw chat'))).toBe(false);
+      // writeSharedMemoriesMirror preserves other-app entries while purging stale mem-cx-*/mem-shared-mem-* entries
+      storeMap.set(
+        SHARED_MEMORIES_KEY,
+        JSON.stringify([
+          { id: 'mem-cx-injury', source: 'cruxlab', category: 'injury', fact: 'Stale phantom pulley', createdAt: '2026-12-01', updatedAt: '2026-12-01' },
+          { id: 'cx-real-1', source: 'cruxlab', category: 'equipment', fact: '20mm edge available', createdAt: '2026-12-01', updatedAt: '2026-12-01' },
+        ]),
+      );
+      writeSharedMemoriesMirror(
+        mergeDirectorMemoryBanks(afterConfirm.directorMemories as any, [], {}),
+      );
+      const mirrorAfter = JSON.parse(storeMap.get(SHARED_MEMORIES_KEY)!);
+      expect(mirrorAfter.some((m: any) => m.id === 'mem-cx-injury')).toBe(false);
+      expect(mirrorAfter.some((m: any) => m.id === 'cx-real-1')).toBe(true);
+      expect(mirrorAfter.some((m: any) => m.fact.includes('long runs on Sunday morning'))).toBe(true);
     } finally {
       delete (globalThis as any).window;
     }

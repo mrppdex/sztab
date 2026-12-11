@@ -40,6 +40,7 @@ export interface ParsedCalendarConstraints {
   maxDurationBySport: Partial<Record<SportId, number>>;
   weekdayMaxDurationMin?: number;
   maxSessionsPerDayOverride?: 1 | 2 | 3;
+  weeklyKmCapOverride?: number;
   injuryAndModalityFlags: {
     easyRunsOnly: boolean;
     suppressFingerboard: boolean;
@@ -191,7 +192,7 @@ export function parseCalendarConstraints(params: {
   revisionFeedback?: string;
   directorMemories?: DirectorMemoryItem[];
   previousProposedSessions?: SztabSession[];
-  biegatakSchedule?: { restDays?: string[]; standingRules?: string[] } | null;
+  biegatakSchedule?: { restDays?: string[]; standingRules?: string[]; runsPerWeek?: number } | null;
 }): ParsedCalendarConstraints {
   const { config, revisionFeedback, directorMemories = [], previousProposedSessions = [], biegatakSchedule } = params;
 
@@ -290,7 +291,16 @@ export function parseCalendarConstraints(params: {
       addRule(source, `Max 1 session/day (${clause})`);
     }
 
-    // 2. Duration caps
+    // 2. Duration & weekly km caps
+    const kmCapMatch = clause.match(
+      /(?:(?:weekly\s+(?:km\s+)?cap|max(?:imum)?|cap)\s*(\d{2,3})\s*km(?:\s*\/\s*wk|\s*per\s*week)?|(\d{2,3})\s*km\s*(?:\/\s*wk|per\s*week|weekly\s*cap))/i,
+    );
+    if (kmCapMatch) {
+      const kmCap = Math.max(5, Math.min(300, Number(kmCapMatch[1] || kmCapMatch[2])));
+      result.weeklyKmCapOverride = kmCap;
+      addRule(source, `Weekly km cap ${kmCap} km/wk`);
+    }
+
     const durCapMatch = clause.match(/(?:max|cap|under|<=|no\s+more\s+than)\s*(\d{2,3})\s*(?:m|min|minutes)\b/i);
     if (durCapMatch) {
       const capMin = Math.max(20, Math.min(180, Number(durCapMatch[1])));
@@ -437,7 +447,13 @@ export function parseCalendarConstraints(params: {
     }
   };
 
-  // Tier 3 (lowest priority): BiegaTak restDays + standingRules + ALL ranked directorMemories (up to 40)
+  // Tier 3 (lowest priority): BiegaTak restDays + standingRules + runsPerWeek + ALL ranked directorMemories (up to 40)
+  if (typeof biegatakSchedule?.runsPerWeek === 'number' && biegatakSchedule.runsPerWeek > 0) {
+    const rpw = Math.max(1, Math.min(7, Math.round(biegatakSchedule.runsPerWeek)));
+    result.sportCountOverrides.biegatak = rpw;
+    result.trackCountOverrides.running = rpw;
+    addRule('memory', `BiegaTak schedule cap: max ${rpw} runs/week`);
+  }
   if (Array.isArray(biegatakSchedule?.restDays)) {
     for (const rd of biegatakSchedule.restDays) {
       const dates = resolveDatesInText(rd, config);

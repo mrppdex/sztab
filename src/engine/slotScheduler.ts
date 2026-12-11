@@ -423,7 +423,12 @@ export function enforcePlanConstraints(
       const trackSum = (config.orderedTracks ?? [])
         .filter((t) => t.sport === sport && t.enabled)
         .reduce((sum, t) => sum + t.targetSessionsPerWeek, 0);
-      sportCaps[sport] = Math.max(dir.maxSessionsPerWeek, lockedCount, trackSum);
+      if (sport === 'biegatak' || sport === 'cruxlab') {
+        sportCaps[sport] =
+          trackSum > 0 ? Math.min(dir.maxSessionsPerWeek, trackSum) : dir.maxSessionsPerWeek;
+      } else {
+        sportCaps[sport] = Math.max(dir.maxSessionsPerWeek, lockedCount);
+      }
     }
   }
 

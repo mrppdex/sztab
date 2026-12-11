@@ -18,6 +18,7 @@ import {
   loadIntervalsPlannedEvents,
   loadLocalSztabState,
   mergeDirectorMemoryBanks,
+  normalizeMemoryFactKey,
   pullSztabFromCloud,
   readCachedIntervalsPlannedEvents,
   saveCloudSecrets,
@@ -302,12 +303,48 @@ export const sztabActions = {
 
   updateSportDirective(sport: SportId, patch: Partial<SportDirective>) {
     const prev = persistedState.config.sportDirectives[sport];
+    const nextDir = { ...prev, ...patch };
+    let nextOrderedTracks = persistedState.config.orderedTracks;
+
+    if (
+      Array.isArray(nextOrderedTracks) &&
+      (patch.maxSessionsPerWeek !== undefined || patch.maxHoursPerWeek !== undefined)
+    ) {
+      if (sport === 'biegatak' || sport === 'cruxlab') {
+        const targetTrackId = sport === 'biegatak' ? 'running' : 'wall_climbing';
+        nextOrderedTracks = nextOrderedTracks.map((t) =>
+          t.trackId === targetTrackId
+            ? {
+                ...t,
+                ...(patch.maxSessionsPerWeek !== undefined
+                  ? { targetSessionsPerWeek: patch.maxSessionsPerWeek }
+                  : {}),
+                ...(patch.maxHoursPerWeek !== undefined
+                  ? { maxHoursPerWeek: patch.maxHoursPerWeek }
+                  : {}),
+              }
+            : t,
+        );
+      } else if (sport === 'fieldwork' && patch.maxSessionsPerWeek !== undefined) {
+        let budget = Math.max(0, patch.maxSessionsPerWeek);
+        nextOrderedTracks = [...nextOrderedTracks]
+          .sort((a, b) => a.rank - b.rank)
+          .map((t) => {
+            if (t.sport !== 'fieldwork' || !t.enabled) return t;
+            const capped = Math.min(t.targetSessionsPerWeek, budget);
+            budget = Math.max(0, budget - capped);
+            return { ...t, targetSessionsPerWeek: capped };
+          });
+      }
+    }
+
     const nextConfig: OrchestrationConfig = {
       ...persistedState.config,
       sportDirectives: {
         ...persistedState.config.sportDirectives,
-        [sport]: { ...prev, ...patch },
+        [sport]: nextDir,
       },
+      ...(nextOrderedTracks ? { orderedTracks: nextOrderedTracks } : {}),
     };
     nextConfig.fieldworkSubFocus = resolveEffectiveFieldworkSubFocus(nextConfig);
     emit({ ...persistedState, config: nextConfig });
@@ -485,7 +522,7 @@ export const sztabActions = {
     const nowIso = new Date().toISOString();
     const item: DirectorMemoryItem = {
       id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      source: input.source ?? 'athlete',
+      source: input.source === 'director' ? 'director' : 'athlete',
       category: input.category,
       fact,
       pinned: Boolean(input.pinned),
@@ -516,7 +553,7 @@ export const sztabActions = {
     const nowIso = new Date().toISOString();
     const item: DirectorMemoryItem = {
       id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      source: target.source,
+      source: target.source === 'director' ? 'director' : 'athlete',
       category: target.category,
       fact,
       pinned: true,
@@ -731,20 +768,11 @@ export const sztabActions = {
       lastMessage: `Convening Head-Coach Director & 3-App Round-Table via ${providerLabel}…`,
     });
     try {
-      // Live-sync cross-app confirmed memories before Pass-1 planning
-      let activeMemories = persistedState.directorMemories ?? [];
-      try {
-        const syncedMem = await syncCrossCoachMemories(
-          activeMemories,
-          persistedState.deletedMemoryIds ?? {},
-        );
-        if (syncedMem.memories.length !== activeMemories.length || syncedMem.addedCount > 0) {
-          activeMemories = syncedMem.memories;
-          persistedState = { ...persistedState, directorMemories: activeMemories };
-        }
-      } catch {
-        // Best-effort offline fallback
-      }
+      const activeMemories = mergeDirectorMemoryBanks(
+        persistedState.directorMemories ?? [],
+        [],
+        persistedState.deletedMemoryIds ?? {},
+      );
 
       const proposal = await runDirectorRoundTable(
         persistedState.config,
@@ -759,19 +787,23 @@ export const sztabActions = {
       // Stage extracted memories as opt-in candidates (NEVER auto-save silently)
       const existingFacts = new Set(
         [
-          ...(persistedState.directorMemories ?? []),
+          ...activeMemories,
           ...(persistedState.pendingMemoryCandidates ?? []),
-        ].map((m) => m.fact.trim().toLowerCase()),
+        ].map((m) => normalizeMemoryFactKey(m.fact)),
       );
-      const newCandidates: PendingMemoryCandidate[] = (proposal.extractedMemories ?? [])
-        .filter((m) => m.fact && !existingFacts.has(m.fact.trim().toLowerCase()))
-        .map((m) => ({
+      const newCandidates: PendingMemoryCandidate[] = [];
+      for (const m of proposal.extractedMemories ?? []) {
+        const factKey = normalizeMemoryFactKey(m.fact);
+        if (!factKey || existingFacts.has(factKey)) continue;
+        existingFacts.add(factKey);
+        newCandidates.push({
           id: m.id,
-          source: m.source,
+          source: m.source === 'director' ? 'director' : 'athlete',
           category: m.category,
-          fact: m.fact,
+          fact: m.fact.trim(),
           createdAt: m.createdAt,
-        }));
+        });
+      }
       const nextCandidates = [
         ...(persistedState.pendingMemoryCandidates ?? []),
         ...newCandidates,
@@ -817,19 +849,11 @@ export const sztabActions = {
     }
 
     try {
-      let activeMemories = persistedState.directorMemories ?? [];
-      try {
-        const syncedMem = await syncCrossCoachMemories(
-          activeMemories,
-          persistedState.deletedMemoryIds ?? {},
-        );
-        if (syncedMem.memories.length !== activeMemories.length || syncedMem.addedCount > 0) {
-          activeMemories = syncedMem.memories;
-          persistedState = { ...persistedState, directorMemories: activeMemories };
-        }
-      } catch {
-        // Best-effort offline fallback
-      }
+      const activeMemories = mergeDirectorMemoryBanks(
+        persistedState.directorMemories ?? [],
+        [],
+        persistedState.deletedMemoryIds ?? {},
+      );
 
       const proposal = await runDirectorRoundTable(
         persistedState.config,
@@ -845,19 +869,23 @@ export const sztabActions = {
       );
       const existingFacts = new Set(
         [
-          ...(persistedState.directorMemories ?? []),
+          ...activeMemories,
           ...(persistedState.pendingMemoryCandidates ?? []),
-        ].map((m) => m.fact.trim().toLowerCase()),
+        ].map((m) => normalizeMemoryFactKey(m.fact)),
       );
-      const newCandidates: PendingMemoryCandidate[] = (proposal.extractedMemories ?? [])
-        .filter((m) => m.fact && !existingFacts.has(m.fact.trim().toLowerCase()))
-        .map((m) => ({
+      const newCandidates: PendingMemoryCandidate[] = [];
+      for (const m of proposal.extractedMemories ?? []) {
+        const factKey = normalizeMemoryFactKey(m.fact);
+        if (!factKey || existingFacts.has(factKey)) continue;
+        existingFacts.add(factKey);
+        newCandidates.push({
           id: m.id,
-          source: m.source,
+          source: m.source === 'director' ? 'director' : 'athlete',
           category: m.category,
-          fact: m.fact,
+          fact: m.fact.trim(),
           createdAt: m.createdAt,
-        }));
+        });
+      }
       const nextCandidates = [
         ...(persistedState.pendingMemoryCandidates ?? []),
         ...newCandidates,
@@ -1070,7 +1098,18 @@ export const sztabActions = {
         try {
           await sztabActions.pullCloudNow();
           await sztabActions.refreshCloudSecrets();
-          void sztabActions.syncCoachMemories();
+          const cleaned = mergeDirectorMemoryBanks(
+            persistedState.directorMemories ?? [],
+            [],
+            persistedState.deletedMemoryIds ?? {},
+          );
+          if (cleaned.length !== (persistedState.directorMemories ?? []).length) {
+            writeSharedMemoriesMirror(cleaned);
+            emit({ ...persistedState, directorMemories: cleaned }, undefined, {
+              skipCloudSync: true,
+              preserveUpdatedAt: true,
+            });
+          }
           void sztabActions.refreshAcceptanceStatus();
         } finally {
           cloudSyncInFlight = null;
@@ -1092,8 +1131,19 @@ export const sztabActions = {
     if (user) {
       await hydrateSignedInUser();
     } else {
+      const cleaned = mergeDirectorMemoryBanks(
+        persistedState.directorMemories ?? [],
+        [],
+        persistedState.deletedMemoryIds ?? {},
+      );
+      if (cleaned.length !== (persistedState.directorMemories ?? []).length) {
+        writeSharedMemoriesMirror(cleaned);
+        emit({ ...persistedState, directorMemories: cleaned }, undefined, {
+          skipCloudSync: true,
+          preserveUpdatedAt: true,
+        });
+      }
       void sztabActions.refreshIntervalsEvents();
-      void sztabActions.syncCoachMemories();
       void sztabActions.refreshAcceptanceStatus();
     }
   },

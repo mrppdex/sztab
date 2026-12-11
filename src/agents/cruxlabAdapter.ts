@@ -41,6 +41,9 @@ function isWithin48hOfFingerboard(dateIso: string, peerFingerDates: string[]): b
   return peerFingerDates.some((fd) => daysBetweenIso(dateIso, fd) < 2);
 }
 
+const NO_INJURY_REGEX =
+  /^(?:no\s+(?:current\s+)?(?:pain|injur(?:y|ies))|none|n\/a|nil|healthy|pain[- ]?free|\-+)\.?$/i;
+
 export async function loadCruxlabStateAndMemory(
   fetchImpl: typeof fetch = fetch,
 ): Promise<CruxlabLoadedContext> {
@@ -83,16 +86,31 @@ export async function loadCruxlabStateAndMemory(
     }
   }
 
-  const sharedMemories = readLocalJson('paweldos.sharedMemories.v1');
-  const rawMems = [
-    ...(Array.isArray(store?.coachMemories) ? store.coachMemories : []),
-    ...(Array.isArray(sharedMemories) ? sharedMemories : []),
-  ];
+  // Treat demo Maya Chen store as unconfigured
+  if (store?.athlete?.id === 'athlete-maya-chen') {
+    return { state: null, memories: [], peerContext };
+  }
+
+  // Normalize no-injury strings for real athletes
+  if (store?.athlete && typeof store.athlete.injuryNotes === 'string') {
+    const trimmedNotes = store.athlete.injuryNotes.trim();
+    if (!trimmedNotes || NO_INJURY_REGEX.test(trimmedNotes)) {
+      store = {
+        ...store,
+        athlete: {
+          ...store.athlete,
+          injuryNotes: '',
+        },
+      };
+    }
+  }
+
+  const rawMems = Array.isArray(store?.coachMemories) ? store.coachMemories : [];
   const seen = new Set<string>();
   const memories: Array<{ category: string; fact: string }> = [];
   for (const m of rawMems) {
     if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
-    const key = m.fact.trim().toLowerCase();
+    const key = m.fact.trim().toLowerCase().replace(/\s+/g, ' ');
     if (seen.has(key)) continue;
     seen.add(key);
     memories.push({ category: String(m.category || 'coach_note'), fact: m.fact.trim() });

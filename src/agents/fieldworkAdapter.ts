@@ -310,17 +310,29 @@ export async function loadFieldworkStateAndMemory(
 
   const historyList = Array.isArray(coachHistory) ? coachHistory : [];
   const loggedSessions = Array.isArray(adaptive?.sessions) ? adaptive.sessions : [];
-  const sharedMems = readLocalJson('paweldos.sharedMemories.v1');
-  const coachMemories = [
-    ...(Array.isArray(adaptive?.coachMemories) ? adaptive.coachMemories : []),
-    ...(Array.isArray(sharedMems) ? sharedMems : []),
-  ];
+  const coachMemories = Array.isArray(adaptive?.coachMemories) ? adaptive.coachMemories : [];
   const memoryCount = coachMemories.length + historyList.length + loggedSessions.length;
+
+  // Ignore checkIn.soreness if checkIn date/timestamp is >72h old
+  let sanitizedCheckIn = checkIn;
+  if (checkIn && typeof checkIn === 'object' && checkIn.soreness) {
+    const rawTs = checkIn.updatedAt ?? checkIn.timestamp ?? checkIn.date;
+    const parsedTs =
+      typeof rawTs === 'number'
+        ? rawTs
+        : typeof rawTs === 'string' && rawTs.trim()
+          ? Date.parse(rawTs)
+          : NaN;
+    if (Number.isFinite(parsedTs) && Date.now() - parsedTs > 72 * 60 * 60 * 1000) {
+      const { soreness: _ignored, ...rest } = checkIn;
+      sanitizedCheckIn = rest;
+    }
+  }
 
   return {
     fieldworkState: {
       ...(adaptive ? { adaptive } : {}),
-      ...(checkIn ? { checkIn } : {}),
+      ...(sanitizedCheckIn ? { checkIn: sanitizedCheckIn } : {}),
       ...(setup ? { setup } : {}),
       ...(gearMode ? { gearMode } : {}),
       ...(resolvedEquipmentIds.length > 0 ? { equipmentIds: resolvedEquipmentIds } : {}),

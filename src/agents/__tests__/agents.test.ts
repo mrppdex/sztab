@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  enforceBiegatakWeeklyVolumeCap,
   enforceRunningPaceCeiling,
   proposeBiegatakSessions,
   validateBiegatakWorkoutSteps,
 } from '../biegatakAdapter.ts';
-import { proposeCruxlabSessions } from '../cruxlabAdapter.ts';
+import {
+  loadCruxlabStateAndMemory,
+  proposeCruxlabSessions,
+} from '../cruxlabAdapter.ts';
 import {
   allocateSlotDirectives,
   callDirectorPass1Ai,
@@ -15,6 +19,7 @@ import { parseCalendarConstraints } from '../../engine/calendarConstraints.ts';
 import {
   filterToFieldworkLibrary,
   loadFieldworkExerciseLibrary,
+  loadFieldworkStateAndMemory,
   proposeFieldworkSessions,
   resolveEffectiveFieldworkSubFocus,
 } from '../fieldworkAdapter.ts';
@@ -762,5 +767,168 @@ describe('domain adapters & director round-table', () => {
     expect(proposal.appliedMemoriesAndRules?.some((r) => r.label.includes('Max 3 sessions/day'))).toBe(true);
     // All 3 sessions can stack onto Saturday 2026-12-12 (with Sunday also open if needed, total 3)
     expect(proposal.proposedSessions).toHaveLength(3);
+  });
+
+  it('filters demo Maya Chen CruxLab store, normalizes no-injury strings, and ignores >72h Fieldwork soreness', async () => {
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      'cruxlab_climbing_store_v1',
+      JSON.stringify({
+        athlete: { id: 'athlete-maya-chen', injuryNotes: 'Mild pulley strain' },
+        coachMemories: [{ id: 'm1', category: 'injury', fact: 'Demo pulley note' }],
+      }),
+    );
+    storeMap.set(
+      'fieldwork.checkin',
+      JSON.stringify({
+        updatedAt: Date.now() - 80 * 60 * 60 * 1000, // 80h ago -> stale
+        soreness: { shoulder: 3 },
+      }),
+    );
+    storeMap.set(
+      'paweldos.sharedMemories.v1',
+      JSON.stringify([{ id: 's1', source: 'athlete', category: 'preference', fact: 'Shared fact' }]),
+    );
+
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storeMap.set(k, v),
+      },
+    };
+
+    try {
+      const demoCtx = await loadCruxlabStateAndMemory(fetch);
+      expect(demoCtx.state).toBeNull();
+      expect(demoCtx.memories).toEqual([]);
+
+      // Real athlete with "No current pain." -> normalized to '' and does NOT pull sharedMemories
+      storeMap.set(
+        'cruxlab_climbing_store_v1',
+        JSON.stringify({
+          athlete: { id: 'athlete-real-1', injuryNotes: 'No current pain.' },
+          coachMemories: [{ id: 'cx-1', category: 'equipment', fact: '20mm edge' }],
+        }),
+      );
+      const realCtx = await loadCruxlabStateAndMemory(fetch);
+      expect(realCtx.state?.athlete?.injuryNotes).toBe('');
+      expect(realCtx.memories).toEqual([{ category: 'equipment', fact: '20mm edge' }]);
+
+      // Fieldwork ignores >72h soreness and does not pull sharedMemories
+      const fwCtx = await loadFieldworkStateAndMemory(fetch);
+      expect((fwCtx.fieldworkState as any).checkIn?.soreness).toBeUndefined();
+      expect((fwCtx.fieldworkState as any).coachMemories).toEqual([]);
+    } finally {
+      delete (globalThis as any).window;
+    }
+  });
+
+  it('caps Pass-1 AI returning 7 daily runs to 5 runs/week and enforces weeklyKmCap & maxLongRunKm', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      'biegatak.snapshotCoachStore.v1',
+      JSON.stringify({
+        profile: {
+          athleteName: 'Pawel',
+          vdot: 49,
+          abilities: { weeklyKmCap: 65, maxLongRunKm: 20 },
+          schedule: { runsPerWeek: 5 },
+          physiology: { lthr: 172, easyHrCapPctLthr: 88, thresholdPaceMps: 3.92 },
+        },
+        memories: [],
+      }),
+    );
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storeMap.set(k, v),
+      },
+    };
+
+    try {
+      // 1. Pass-1 AI returns 7 daily runs (even marked lockedByInstruction) -> capped to 5 runs/week
+      const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes('generativelanguage.googleapis.com')) {
+          const all7 = demo.config.availability.map((a, idx) => ({
+            trackId: 'running',
+            sport: 'biegatak',
+            date: a.date,
+            slot: a.anytime ? 'anytime' : 'evening',
+            durationMin: idx === 6 ? 120 : 80, // ~14-24km each -> way over 65km & 20km
+            lockedByInstruction: true,
+            rationale: 'AI proposed daily run',
+          }));
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          summary: '7 runs proposed',
+                          slotDirectives: all7,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 503, text: async () => 'fallback' };
+      });
+
+      const cfg = {
+        ...demo.config,
+        aiProvider: 'gemini' as const,
+        aiModel: 'gemini-2.5-flash',
+        sportDirectives: {
+          ...demo.config.sportDirectives,
+          biegatak: {
+            ...demo.config.sportDirectives.biegatak,
+            maxSessionsPerWeek: 6, // profile.schedule.runsPerWeek = 5 should cap it to 5
+            maxHoursPerWeek: 8.5,
+          },
+          fieldwork: { ...demo.config.sportDirectives.fieldwork, included: false, priorityTier: 'excluded' as const, maxSessionsPerWeek: 0, maxHoursPerWeek: 0 },
+          cruxlab: { ...demo.config.sportDirectives.cruxlab, included: false, priorityTier: 'excluded' as const, maxSessionsPerWeek: 0, maxHoursPerWeek: 0 },
+        },
+      };
+
+      const proposal = await runDirectorRoundTable(
+        cfg,
+        [],
+        [],
+        { gemini: 'AIza-test' },
+        mockFetch as unknown as typeof fetch,
+      );
+      const runs = proposal.proposedSessions.filter((s) => s.sport === 'biegatak');
+      expect(runs.length).toBeLessThanOrEqual(5);
+      const totalKm = runs.reduce((sum, s) => sum + (s.distanceKm ?? 0), 0);
+      expect(totalKm).toBeLessThanOrEqual(65.1);
+      for (const r of runs) {
+        expect(r.distanceKm ?? 0).toBeLessThanOrEqual(20.1);
+      }
+
+      // 2. Direct enforceBiegatakWeeklyVolumeCap test
+      const overSessions = [
+        { ...runs[0], id: 'r1', durationMin: 120, distanceKm: 25 },
+        { ...runs[0], id: 'r2', durationMin: 100, distanceKm: 22 },
+        { ...runs[0], id: 'r3', durationMin: 100, distanceKm: 22 },
+      ];
+      const capped = enforceBiegatakWeeklyVolumeCap(overSessions, {
+        abilities: { weeklyKmCap: 50, maxLongRunKm: 18 },
+        physiology: { lthr: 172, easyHrCapPctLthr: 88, thresholdPaceMps: 3.92 },
+      });
+      expect(capped.totalKm).toBeLessThanOrEqual(50.1);
+      for (const s of capped.sessions) {
+        expect(s.distanceKm ?? 0).toBeLessThanOrEqual(18.1);
+      }
+    } finally {
+      delete (globalThis as any).window;
+    }
   });
 });

@@ -6,7 +6,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  RefreshCw,
   Search,
   Trash2,
   X,
@@ -21,7 +20,7 @@ import type {
 interface MemoryBankProps {
   memories: DirectorMemoryItem[];
   pendingCandidates?: PendingMemoryCandidate[];
-  syncing: boolean;
+  syncing?: boolean;
   onAddMemory: (input: {
     fact: string;
     category: DirectorMemoryCategory;
@@ -35,7 +34,7 @@ interface MemoryBankProps {
   onDeleteMemory: (id: string) => void;
   onConfirmCandidate?: (id: string, editedFact?: string) => void;
   onDismissCandidate?: (id: string) => void;
-  onSyncCoachMemories: () => void | Promise<unknown>;
+  onSyncCoachMemories?: () => void | Promise<unknown>;
 }
 
 const SOURCE_META: Record<
@@ -75,24 +74,16 @@ const CATEGORY_LABELS: Record<DirectorMemoryCategory, string> = {
 };
 
 const ALL_CATEGORIES = Object.keys(CATEGORY_LABELS) as DirectorMemoryCategory[];
-const ALL_SOURCES: DirectorMemorySource[] = [
-  'athlete',
-  'director',
-  'biegatak',
-  'fieldwork',
-  'cruxlab',
-];
+const ALL_SOURCES: DirectorMemorySource[] = ['athlete', 'director'];
 
 export function MemoryBank({
   memories,
   pendingCandidates = [],
-  syncing,
   onAddMemory,
   onUpdateMemory,
   onDeleteMemory,
   onConfirmCandidate,
   onDismissCandidate,
-  onSyncCoachMemories,
 }: MemoryBankProps) {
   const [newFact, setNewFact] = useState('');
   const [newCategory, setNewCategory] = useState<DirectorMemoryCategory>('preference');
@@ -163,33 +154,23 @@ export function MemoryBank({
 
   return (
     <div className="space-y-6">
-      {/* Header & Cross-Coach Sync */}
+      {/* Header */}
       <section className="sztab-card p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             <Brain className="h-4 w-4 text-[var(--accent-command)]" aria-hidden="true" />
-            <span>Designated AI Director Memory Bank</span>
+            <span>AI Director Memory Bank</span>
             <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 font-mono-num text-[10px]">
               {memories.length} memories
             </span>
           </div>
           <h2 className="text-xl font-bold text-[var(--text-primary)]">
-            Shared Long-Term Memory Across You &amp; All Coaches
+            AI Director Rules &amp; Directives
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
-            Every Round-Table run reads pinned and active facts here—combining your personal rules with key physiology, injury, and coaching notes from BiegaTak, Fieldwork, and CruxLab.
+            SZTAB stores only your AI Director rules &amp; directives (<strong>You</strong> and <strong>AI Director</strong>). BiegaTak, Fieldwork, and CruxLab manage their own specialist memories independently inside their apps.
           </p>
         </div>
-
-        <button
-          type="button"
-          onClick={() => void onSyncCoachMemories()}
-          disabled={syncing}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-sky-400 px-4 py-2.5 text-xs font-semibold text-white dark:text-slate-950 hover:opacity-90 disabled:opacity-60 cursor-pointer shrink-0"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-          <span>{syncing ? 'Syncing Coaches…' : 'Sync All Coaches'}</span>
-        </button>
       </section>
 
       {/* Save to Memory? Opt-In Candidates */}
