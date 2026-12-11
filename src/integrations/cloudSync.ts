@@ -98,6 +98,7 @@ export function createDefaultConfig(weekStartIso = getMondayIso()): Orchestratio
     },
     fieldworkSubFocus: 'running_support',
     doubleDayAllowed: true,
+    maxSessionsPerDay: 3,
     availability,
     targetEvents: [
       {
@@ -497,12 +498,22 @@ export function normalizeSztabState(state: SztabPersistedState): SztabPersistedS
       }
     : null;
 
+  const rawMaxPerDay = state.config.maxSessionsPerDay;
+  const maxSessionsPerDay: 1 | 2 | 3 =
+    rawMaxPerDay === 1 || rawMaxPerDay === 2 || rawMaxPerDay === 3
+      ? rawMaxPerDay
+      : state.config.doubleDayAllowed
+        ? 2
+        : 1;
+
   return {
     ...state,
     version: 2,
     config: {
       ...state.config,
       weekStartIso,
+      maxSessionsPerDay,
+      doubleDayAllowed: maxSessionsPerDay >= 2,
       availability,
     },
     sessions,
@@ -1232,6 +1243,30 @@ export async function initCloudIdentity(
     }
   }
   return getCloudIdentityUser();
+}
+
+export async function storeBrowserPasswordCredential(input: {
+  id: string;
+  password: string;
+  name?: string;
+}): Promise<boolean> {
+  try {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+    const PasswordCtor = (window as unknown as { PasswordCredential?: new (data: { id: string; password: string; name?: string }) => Credential }).PasswordCredential;
+    const storeFn = navigator.credentials?.store;
+    if (typeof PasswordCtor !== 'function' || typeof storeFn !== 'function') return false;
+    const id = input.id.trim();
+    if (!id || !input.password) return false;
+    const cred = new PasswordCtor({
+      id,
+      password: input.password,
+      ...(input.name ? { name: input.name } : {}),
+    });
+    await navigator.credentials.store(cred);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function signInCloudWithEmail(

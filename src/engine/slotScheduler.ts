@@ -31,15 +31,35 @@ export function getOpenSlotsForDay(avail: DayAvailability | undefined): TimeSlot
   return slots;
 }
 
+export function resolveMaxSessionsPerDay(
+  config: Pick<OrchestrationConfig, 'maxSessionsPerDay' | 'doubleDayAllowed'>,
+): 1 | 2 | 3 {
+  if (
+    config.maxSessionsPerDay === 1 ||
+    config.maxSessionsPerDay === 2 ||
+    config.maxSessionsPerDay === 3
+  ) {
+    return config.maxSessionsPerDay;
+  }
+  return config.doubleDayAllowed ? 2 : 1;
+}
+
 export function defaultStartTimeForSlot(
   slot: TimeSlot,
   existingOnDay: SztabSession[] = [],
 ): string {
   if (slot === 'lunch') return '12:30';
-  if (slot === 'evening') return '18:30';
-  // Anytime slot (weekend or Irish Bank Holiday): space out if stacking a second session
-  const hasMorning = existingOnDay.some((s) => toMinutesOfDay(s.startTime) < 13 * 60);
-  return hasMorning ? '16:00' : '09:00';
+  if (slot === 'evening') {
+    const eveningCount = existingOnDay.filter((s) => s.slot === 'evening').length;
+    if (eveningCount === 0) return '18:00';
+    if (eveningCount === 1) return '19:30';
+    return '20:30';
+  }
+  // Anytime slot (weekend or Irish Bank Holiday): stagger across up to 3 sessions
+  const anytimeCount = existingOnDay.filter((s) => s.slot === 'anytime').length;
+  if (anytimeCount === 0) return '09:00';
+  if (anytimeCount === 1) return '13:30';
+  return '17:30';
 }
 
 export function normalizeStartTimeForSlot(
@@ -177,7 +197,8 @@ export function findBestPlacement(
       if (pass === 0 && req.avoidDates?.has(avail.date)) continue;
 
       const daySessions = existingSessions.filter((s) => s.date === avail.date);
-      const maxPerDay = config.doubleDayAllowed ? 2 : pass === 2 ? 2 : 1;
+      const configuredMax = resolveMaxSessionsPerDay(config);
+      const maxPerDay = pass === 2 ? Math.max(2, configuredMax) : configuredMax;
       if (pass === 0 && daySessions.length > 0) continue;
       if (daySessions.length >= maxPerDay) continue;
       if (
@@ -208,7 +229,14 @@ export function findBestPlacement(
 
       for (const slot of slotPriority) {
         if (!openSlots.includes(slot)) continue;
-        if (slot !== 'anytime' && daySessions.some((s) => s.slot === slot)) continue;
+        const slotCount = daySessions.filter((s) => s.slot === slot).length;
+        const slotCap =
+          slot === 'anytime'
+            ? maxPerDay
+            : slot === 'evening' && maxPerDay >= 3
+              ? 2
+              : 1;
+        if (slotCount >= slotCap) continue;
 
         let durationMin =
           pass < 2 ? Math.min(req.desiredDurationMin, remainingDayMin) : req.desiredDurationMin;
@@ -425,7 +453,7 @@ export function enforcePlanConstraints(
     const daySessions = accepted.filter((s) => s.date === raw.date);
     const blockedDaySlots = constraints?.blockedDaySlots?.get(raw.date);
     const openSlots = getOpenSlotsForDay(dayAvail).filter((sl) => !blockedDaySlots?.has(sl));
-    const maxPerDay = config.doubleDayAllowed ? 2 : 1;
+    const maxPerDay = resolveMaxSessionsPerDay(config);
 
     const isDateBlocked =
       !raw.lockedByInstruction &&
@@ -443,13 +471,13 @@ export function enforcePlanConstraints(
     let finalStart = raw.startTime;
 
     if (canKeepDate && dayAvail) {
-      const slotTaken =
-        !raw.lockedByInstruction &&
-        finalSlot !== 'anytime' &&
-        daySessions.some((s) => s.slot === finalSlot);
+      const slotCapacity = (sl: TimeSlot) =>
+        sl === 'anytime' ? maxPerDay : sl === 'evening' && maxPerDay >= 3 ? 2 : 1;
+      const slotCount = daySessions.filter((s) => s.slot === finalSlot).length;
+      const slotTaken = !raw.lockedByInstruction && slotCount >= slotCapacity(finalSlot);
       if ((!openSlots.includes(finalSlot) || slotTaken) && !raw.lockedByInstruction) {
         const alt = openSlots.find(
-          (sl) => sl === 'anytime' || !daySessions.some((s) => s.slot === sl),
+          (sl) => daySessions.filter((s) => s.slot === sl).length < slotCapacity(sl),
         );
         if (alt) {
           finalSlot = alt;

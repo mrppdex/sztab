@@ -10,6 +10,7 @@ import {
   getOpenSlotsForDay,
   LUNCH_MAX_MINUTES,
   modulateSessionLoad,
+  resolveMaxSessionsPerDay,
 } from '../engine/slotScheduler.ts';
 import type {
   CalendarBusyBlock,
@@ -577,6 +578,7 @@ Return ONLY JSON:
 
   const user = JSON.stringify({
     weekStartIso: config.weekStartIso,
+    maxSessionsPerDay: resolveMaxSessionsPerDay(config),
     availability: config.availability,
     busyBlocks,
     orderedTracks: tracks,
@@ -1004,9 +1006,14 @@ export async function runDirectorRoundTable(
     .filter(Boolean)
     .filter((v, idx, arr) => arr.indexOf(v) === idx)
     .join('\n');
-  const effectiveConfig: OrchestrationConfig = combinedPrompt
-    ? { ...config, directorPrompt: combinedPrompt }
-    : config;
+  const effectiveMaxPerDay =
+    constraints.maxSessionsPerDayOverride ?? resolveMaxSessionsPerDay(config);
+  const effectiveConfig: OrchestrationConfig = {
+    ...config,
+    maxSessionsPerDay: effectiveMaxPerDay,
+    doubleDayAllowed: effectiveMaxPerDay >= 2,
+    ...(combinedPrompt ? { directorPrompt: combinedPrompt } : {}),
+  };
 
   const briefNote = effectiveConfig.directorPrompt?.trim()
     ? ` Athlete brief: "${effectiveConfig.directorPrompt.trim()}".`
@@ -1055,7 +1062,7 @@ export async function runDirectorRoundTable(
 
   if ((effectiveConfig.aiProvider === 'deepseek' || effectiveConfig.aiProvider === 'gemini') && hasProviderKey) {
     const pass1Ai = await callDirectorPass1Ai(
-      config,
+      effectiveConfig,
       busyBlocks,
       directorMemories,
       constraints,

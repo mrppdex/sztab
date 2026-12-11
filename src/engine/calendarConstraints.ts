@@ -39,6 +39,7 @@ export interface ParsedCalendarConstraints {
   maxDurationByDate: Map<string, number>;
   maxDurationBySport: Partial<Record<SportId, number>>;
   weekdayMaxDurationMin?: number;
+  maxSessionsPerDayOverride?: 1 | 2 | 3;
   injuryAndModalityFlags: {
     easyRunsOnly: boolean;
     suppressFingerboard: boolean;
@@ -275,6 +276,18 @@ export function parseCalendarConstraints(params: {
     if (forceBw) {
       result.injuryAndModalityFlags.forceBodyweight = true;
       addRule(source, `Bodyweight only (${clause})`);
+    }
+
+    // 1b. Max sessions per day overrides
+    if (/\b(?:triple\s+days?|3\s+sessions?\s+(?:a|per)\s+day)\b/i.test(clause)) {
+      result.maxSessionsPerDayOverride = 3;
+      addRule(source, `Max 3 sessions/day (${clause})`);
+    } else if (/\b(?:double\s+days?\s+max|max\s+2\s+sessions?\s+(?:a|per)\s+day)\b/i.test(clause)) {
+      result.maxSessionsPerDayOverride = 2;
+      addRule(source, `Max 2 sessions/day (${clause})`);
+    } else if (/\b(?:no\s+double\s+days?|single\s+sessions?\s+only|1\s+session\s+(?:a|per)\s+day)\b/i.test(clause)) {
+      result.maxSessionsPerDayOverride = 1;
+      addRule(source, `Max 1 session/day (${clause})`);
     }
 
     // 2. Duration caps

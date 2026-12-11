@@ -10,7 +10,12 @@ import type {
 } from '../types/sztab.ts';
 import { analyzeCausalEdges, findBusyConflicts } from './interference.ts';
 import { addDaysIso } from './loadForecast.ts';
-import { defaultStartTimeForSlot, getOpenSlotsForDay, LUNCH_MAX_MINUTES } from './slotScheduler.ts';
+import {
+  defaultStartTimeForSlot,
+  getOpenSlotsForDay,
+  LUNCH_MAX_MINUTES,
+  resolveMaxSessionsPerDay,
+} from './slotScheduler.ts';
 
 const TIER_RANK: Record<PriorityTier, number> = {
   primary_peak: 3,
@@ -63,7 +68,7 @@ export function rebalanceForLifeEvent(
           const avail = config.availability.find((a) => a.date === d);
           const openSlots = getOpenSlotsForDay(avail);
           const countOnDay = updated.filter((s) => s.date === d).length;
-          return avail && openSlots.length > 0 && countOnDay < (config.doubleDayAllowed ? 2 : 1);
+          return avail && openSlots.length > 0 && countOnDay < resolveMaxSessionsPerDay(config);
         });
         if (movedDate) {
           const avail = config.availability.find((a) => a.date === movedDate)!;

@@ -231,6 +231,12 @@ export function UnifiedCalendar({
     [edges, hoveredEdgeId, selectedEdgeId],
   );
 
+  const activeArc = useMemo(
+    () =>
+      arcGeometries.find((a) => a.edge.id === (hoveredEdgeId ?? selectedEdgeId)) ?? null,
+    [arcGeometries, hoveredEdgeId, selectedEdgeId],
+  );
+
   const computeArcs = useCallback(() => {
     const container = gridContainerRef.current;
     if (!container || viewMode !== 'week' || filteredEdges.length === 0) {
@@ -940,47 +946,59 @@ export function UnifiedCalendar({
         </section>
       )}
 
-      {/* Active Edge Tooltip / Inspector Banner */}
-      {activeEdge && viewMode === 'week' && (
-        <div
-          role="status"
-          className="sztab-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-l-4"
-          style={{ borderLeftColor: getArcStroke(activeEdge) }}
-        >
-          <div className="space-y-0.5">
-            <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
-              <span className="uppercase font-mono-num px-1.5 py-0.5 rounded bg-[var(--bg-surface-muted)]">
-                {activeEdge.kind} · {activeEdge.severity}
-              </span>
-              <span>{activeEdge.title}</span>
-              <span className="font-mono-num text-[var(--text-muted)]">
-                ({activeEdge.hoursApart}h apart · {SYSTEM_META[activeEdge.system].short})
-              </span>
-            </div>
-            <p className="text-xs text-[var(--text-secondary)]">{activeEdge.explanation}</p>
-            {activeEdge.recommendation && (
-              <p className="text-xs font-medium text-[var(--text-primary)]">
-                Recommendation: {activeEdge.recommendation}
-              </p>
-            )}
-          </div>
-          {selectedEdgeId && (
-            <button
-              type="button"
-              onClick={() => setSelectedEdgeId(null)}
-              className="self-start sm:self-center rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-              aria-label="Clear selected causal edge"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      )}
-
       {/* WEEK TIME-GRID */}
       {viewMode === 'week' ? (
         <div className="sztab-card p-3 sm:p-4 overflow-x-auto">
           <div ref={gridContainerRef} className="relative min-w-[820px]">
+            {/* Floating Edge Inspector Overlay (zero vertical layout shift) */}
+            {activeEdge && activeArc && (
+              <div
+                role="status"
+                className={`sztab-card absolute z-30 p-3 shadow-xl border-l-4 ${
+                  selectedEdgeId === activeEdge.id ? 'pointer-events-auto' : 'pointer-events-none'
+                }`}
+                style={{
+                  borderLeftColor: getArcStroke(activeEdge),
+                  top: activeArc.midY < 160 ? activeArc.midY + 14 : activeArc.midY - 14,
+                  ...(activeArc.midY >= 160 ? { transform: 'translateY(-100%)' } : {}),
+                  left: `clamp(8px, calc(${activeArc.midX}px - 170px), calc(100% - 348px))`,
+                  width: 'min(340px, calc(100% - 16px))',
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-[var(--text-primary)]">
+                      <span className="uppercase font-mono-num px-1.5 py-0.5 rounded bg-[var(--bg-surface-muted)] text-[10px]">
+                        {activeEdge.kind} · {activeEdge.severity}
+                      </span>
+                      <span>{activeEdge.title}</span>
+                    </div>
+                    <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                      {activeEdge.hoursApart}h apart · {SYSTEM_META[activeEdge.system].short}
+                    </div>
+                    <p className="text-xs text-[var(--text-secondary)]">{activeEdge.explanation}</p>
+                    {activeEdge.recommendation && (
+                      <p className="text-xs font-medium text-[var(--text-primary)]">
+                        Recommendation: {activeEdge.recommendation}
+                      </p>
+                    )}
+                    {selectedEdgeId !== activeEdge.id && (
+                      <p className="text-[10px] text-[var(--text-muted)]">Click dot to pin</p>
+                    )}
+                  </div>
+                  {selectedEdgeId === activeEdge.id && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedEdgeId(null)}
+                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] cursor-pointer shrink-0"
+                      aria-label="Clear selected causal edge"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {/* SVG Causal Interference & Synergy Arc Overlay */}
             {arcGeometries.length > 0 && (
               <svg
@@ -1032,8 +1050,24 @@ export function UnifiedCalendar({
                         : 'url(#sztab-arrow-warning)';
 
                   return (
-                    <g key={edge.id} className="pointer-events-auto cursor-pointer">
+                    <g
+                      key={edge.id}
+                      className="pointer-events-auto cursor-pointer"
+                      onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                      onMouseLeave={() => setHoveredEdgeId(null)}
+                      onClick={() =>
+                        setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
+                      }
+                    >
                       <path
+                        d={`M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`}
+                        fill="none"
+                        stroke="transparent"
+                        strokeWidth={10}
+                      />
+                      <circle cx={midX} cy={midY} r={11} fill="transparent" />
+                      <path
+                        className="pointer-events-none"
                         d={`M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`}
                         fill="none"
                         stroke={stroke}
@@ -1041,24 +1075,15 @@ export function UnifiedCalendar({
                         strokeDasharray={edge.kind === 'interference' ? '5 4' : undefined}
                         strokeOpacity={isHighlighted ? 0.95 : 0.65}
                         markerEnd={marker}
-                        onMouseEnter={() => setHoveredEdgeId(edge.id)}
-                        onMouseLeave={() => setHoveredEdgeId(null)}
-                        onClick={() =>
-                          setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
-                        }
                       />
                       <circle
+                        className="pointer-events-none"
                         cx={midX}
                         cy={midY}
-                        r={isHighlighted ? 7 : 5}
+                        r={isHighlighted ? 6.5 : 5}
                         fill={stroke}
                         stroke="var(--bg-surface)"
                         strokeWidth={2}
-                        onMouseEnter={() => setHoveredEdgeId(edge.id)}
-                        onMouseLeave={() => setHoveredEdgeId(null)}
-                        onClick={() =>
-                          setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
-                        }
                       />
                     </g>
                   );

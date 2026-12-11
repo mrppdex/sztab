@@ -17,6 +17,7 @@ import {
   normalizeSztabState,
   pullSztabFromCloud,
   saveCloudSecrets,
+  storeBrowserPasswordCredential,
   syncCrossCoachMemories,
   syncSztabToCloud,
   writeCrossAppLocalMirrors,
@@ -952,6 +953,53 @@ describe('Cloud Sync API protocol', () => {
       expect(fwCal.specSummary).toContain('bm2000, band');
     } finally {
       delete (globalThis as any).window;
+    }
+  });
+
+  it('stores browser PasswordCredential safely when supported and swallows errors', async () => {
+    try {
+      // Missing API -> returns false without throwing
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('navigator', {});
+      expect(await storeBrowserPasswordCredential({ id: 'a@b.com', password: 'secret' })).toBe(false);
+
+      // Happy path
+      const stored: any[] = [];
+      class MockPasswordCredential {
+        data: any;
+        constructor(data: any) {
+          this.data = data;
+        }
+      }
+      vi.stubGlobal('window', { PasswordCredential: MockPasswordCredential });
+      vi.stubGlobal('navigator', {
+        credentials: {
+          store: vi.fn(async (cred: any) => {
+            stored.push(cred.data);
+          }),
+        },
+      });
+      expect(
+        await storeBrowserPasswordCredential({
+          id: ' pawel@example.com ',
+          password: 'secret123',
+          name: 'Pawel',
+        }),
+      ).toBe(true);
+      expect(stored).toEqual([{ id: 'pawel@example.com', password: 'secret123', name: 'Pawel' }]);
+
+      // Empty password -> false
+      expect(await storeBrowserPasswordCredential({ id: 'pawel@example.com', password: '' })).toBe(false);
+
+      // Rejected store() -> swallowed, returns false
+      vi.stubGlobal('navigator', {
+        credentials: {
+          store: vi.fn().mockRejectedValue(new Error('not allowed')),
+        },
+      });
+      expect(await storeBrowserPasswordCredential({ id: 'pawel@example.com', password: 'secret123' })).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

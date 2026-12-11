@@ -400,12 +400,25 @@ export const sztabActions = {
     });
   },
 
-  toggleDoubleDayAllowed() {
+  setMaxSessionsPerDay(maxSessionsPerDay: 1 | 2 | 3) {
     emit({
       ...persistedState,
       config: {
         ...persistedState.config,
-        doubleDayAllowed: !persistedState.config.doubleDayAllowed,
+        maxSessionsPerDay,
+        doubleDayAllowed: maxSessionsPerDay >= 2,
+      },
+    });
+  },
+
+  toggleDoubleDayAllowed() {
+    const nextDouble = !persistedState.config.doubleDayAllowed;
+    emit({
+      ...persistedState,
+      config: {
+        ...persistedState.config,
+        doubleDayAllowed: nextDouble,
+        maxSessionsPerDay: nextDouble ? 2 : 1,
       },
     });
   },

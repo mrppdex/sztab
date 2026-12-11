@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { createDefaultOrderedTracks } from '../agents/directorHarness';
 import { isWeekendIso } from '../engine/irishHolidays';
+import { resolveMaxSessionsPerDay } from '../engine/slotScheduler';
 import type {
   AiProviderMode,
   DayAvailability,
@@ -64,6 +65,7 @@ interface CommandDeckProps {
   onUpdateTrackConfig?: (trackId: TrainingTrackId, patch: Partial<TrainingTrackConfig>) => void;
   onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
   onSetDoubleDayAllowed: (allowed: boolean) => void;
+  onSetMaxSessionsPerDay?: (max: 1 | 2 | 3) => void;
   onUpdateAvailability: (date: string, patch: Partial<DayAvailability>) => void;
   onAddTargetEvent: (event: Omit<TargetEvent, 'id'>) => void;
   onRemoveTargetEvent: (id: string) => void;
@@ -122,6 +124,7 @@ export function CommandDeck({
   onUpdateTrackConfig,
   onSetFieldworkSubFocus,
   onSetDoubleDayAllowed,
+  onSetMaxSessionsPerDay,
   onUpdateAvailability,
   onAddTargetEvent,
   onRemoveTargetEvent,
@@ -588,16 +591,42 @@ export function CommandDeck({
                 Mon–Fri: Lunch (45–60m) &amp; Evening (after 6pm). Weekends &amp; Irish Bank Holidays: Anytime.
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] cursor-pointer">
-              <input
-                type="checkbox"
-                role="switch"
-                checked={config.doubleDayAllowed}
-                onChange={(e) => onSetDoubleDayAllowed(e.target.checked)}
-                className="h-4 w-7"
-              />
-              <span>Allow Double-Days (Lunch + Eve / 2× Anytime)</span>
-            </label>
+            <div
+              className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5"
+              title="1× Single: 1/day · 2× Double: Lunch + Eve / 2× Anytime · 3× Triple: Lunch + 2× Eve / 3× Anytime"
+            >
+              <span className="text-xs font-medium text-[var(--text-secondary)]">Max / Day</span>
+              <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                {([
+                  { val: 1 as const, label: '1× Single' },
+                  { val: 2 as const, label: '2× Double' },
+                  { val: 3 as const, label: '3× Triple' },
+                ]).map((opt) => {
+                  const activeMax = resolveMaxSessionsPerDay(config);
+                  const isActive = activeMax === opt.val;
+                  return (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => {
+                        if (onSetMaxSessionsPerDay) {
+                          onSetMaxSessionsPerDay(opt.val);
+                        } else {
+                          onSetDoubleDayAllowed(opt.val >= 2);
+                        }
+                      }}
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-slate-900 text-white dark:bg-sky-400 dark:text-slate-950'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -1063,6 +1092,8 @@ export function CommandDeck({
                         id={`key-${field.key}`}
                         type={field.type}
                         autoComplete="off"
+                        data-1p-ignore="true"
+                        data-lpignore="true"
                         placeholder={field.placeholder}
                         value={localApiKeys?.[field.key] ?? ''}
                         onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}

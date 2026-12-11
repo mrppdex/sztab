@@ -137,6 +137,7 @@ export interface OrchestrationConfig {
   orderedTracks?: TrainingTrackConfig[];
   fieldworkSubFocus: FieldworkSubFocus;
   doubleDayAllowed: boolean;
+  maxSessionsPerDay?: 1 | 2 | 3;
   availability: DayAvailability[];
   targetEvents: TargetEvent[];
   aiProvider: AiProviderMode;
@@ -221,6 +222,7 @@ export interface WhatIfScenario {
     sportDirectives?: Partial<Record<SportId, Partial<SportDirective>>>;
     fieldworkSubFocus?: FieldworkSubFocus;
     doubleDayAllowed?: boolean;
+    maxSessionsPerDay?: 1 | 2 | 3;
   };
 }
 

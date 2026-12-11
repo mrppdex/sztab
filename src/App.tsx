@@ -31,6 +31,7 @@ import {
   exportToMarkdown,
 } from './engine/exporters';
 import { DEFAULT_WHAT_IF_SCENARIOS } from './engine/whatIf';
+import { storeBrowserPasswordCredential } from './integrations/cloudSync';
 import { sztabActions, useSztabStore } from './store/useSztabStore';
 import type { GCalSyncDiff, OrchestrationConfig, WhatIfScenario } from './types/sztab';
 
@@ -221,6 +222,7 @@ export default function App() {
                   void store.syncCloudNow();
                 } else {
                   setAuthError(null);
+                  setAuthPassword('');
                   setAuthDialogOpen(true);
                 }
               }}
@@ -253,7 +255,10 @@ export default function App() {
             {store.cloudStatus.signedIn && (
               <button
                 type="button"
-                onClick={() => void store.signOutCloud()}
+                onClick={() => {
+                  setAuthPassword('');
+                  void store.signOutCloud();
+                }}
                 title={`Sign out (${store.cloudStatus.userEmail || 'cloud'})`}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
               >
@@ -364,6 +369,7 @@ export default function App() {
                   store.toggleDoubleDayAllowed();
                 }
               }}
+              onSetMaxSessionsPerDay={(max) => store.setMaxSessionsPerDay(max)}
               onUpdateAvailability={(date, patch) =>
                 store.updateDayAvailability(date, patch)
               }
@@ -578,6 +584,8 @@ export default function App() {
           and encrypted API keys across BiegaTak, Fieldwork, and CruxLab.
         </p>
         <form
+          method="post"
+          action="/sztab/login"
           className="space-y-3"
           onSubmit={async (e) => {
             e.preventDefault();
@@ -585,7 +593,11 @@ export default function App() {
             setAuthError(null);
             try {
               await store.signInCloud(authEmail, authPassword);
-              setAuthPassword('');
+              await storeBrowserPasswordCredential({
+                id: authEmail.trim(),
+                password: authPassword,
+                name: authEmail.trim(),
+              });
               setAuthDialogOpen(false);
             } catch (err) {
               setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
@@ -600,9 +612,11 @@ export default function App() {
             </label>
             <input
               id="sztab-email"
+              name="username"
               type="email"
               required
-              autoComplete="email"
+              autoComplete="username"
+              spellCheck={false}
               value={authEmail}
               onChange={(e) => setAuthEmail(e.target.value)}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)]"
@@ -614,6 +628,7 @@ export default function App() {
             </label>
             <input
               id="sztab-password"
+              name="password"
               type="password"
               required
               autoComplete="current-password"

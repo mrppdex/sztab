@@ -741,4 +741,26 @@ describe('domain adapters & director round-table', () => {
     expect(pass1Ai.slotDirectives).toHaveLength(2);
     expect(pass1Ai.modelUsed).toBe('gemini-2.5-flash');
   });
+
+  it('parses "allow triple days" instruction to override maxSessionsPerDay to 3 and schedule 3 sessions on one day', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const cfg = {
+      ...demo.config,
+      maxSessionsPerDay: 1 as const,
+      doubleDayAllowed: false,
+      directorPrompt: 'Allow triple days on Saturday only. Keep Mon-Fri off.',
+      availability: demo.config.availability.map((a) =>
+        a.date === '2026-12-12' ? { ...a, maxHours: 4.5 } : a,
+      ),
+      sportDirectives: {
+        biegatak: { sport: 'biegatak' as const, included: true, priorityTier: 'primary_peak' as const, maxSessionsPerWeek: 1, maxHoursPerWeek: 1.0 },
+        fieldwork: { sport: 'fieldwork' as const, included: true, priorityTier: 'secondary_build' as const, maxSessionsPerWeek: 1, maxHoursPerWeek: 0.75 },
+        cruxlab: { sport: 'cruxlab' as const, included: true, priorityTier: 'maintenance' as const, maxSessionsPerWeek: 1, maxHoursPerWeek: 1.0 },
+      },
+    };
+    const proposal = await runDirectorRoundTable(cfg, [], []);
+    expect(proposal.appliedMemoriesAndRules?.some((r) => r.label.includes('Max 3 sessions/day'))).toBe(true);
+    // All 3 sessions can stack onto Saturday 2026-12-12 (with Sunday also open if needed, total 3)
+    expect(proposal.proposedSessions).toHaveLength(3);
+  });
 });

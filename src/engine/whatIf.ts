@@ -81,13 +81,22 @@ export function applyScenarioPatch(
       }
     }
   }
+  const nextMaxPerDay: 1 | 2 | 3 =
+    scenario.configPatch.maxSessionsPerDay !== undefined
+      ? scenario.configPatch.maxSessionsPerDay
+      : scenario.configPatch.doubleDayAllowed !== undefined
+        ? scenario.configPatch.doubleDayAllowed
+          ? Math.max(2, base.maxSessionsPerDay ?? 2) as 2 | 3
+          : 1
+        : base.maxSessionsPerDay ?? (base.doubleDayAllowed ? 2 : 1);
+
   return {
     ...base,
     sportDirectives: nextDirectives,
     fieldworkSubFocus:
       scenario.configPatch.fieldworkSubFocus ?? base.fieldworkSubFocus,
-    doubleDayAllowed:
-      scenario.configPatch.doubleDayAllowed ?? base.doubleDayAllowed,
+    maxSessionsPerDay: nextMaxPerDay,
+    doubleDayAllowed: nextMaxPerDay >= 2,
   };
 }
 

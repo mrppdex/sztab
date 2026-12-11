@@ -16,6 +16,11 @@ import { computeLoadForecast } from '../loadForecast.ts';
 import { rebalanceForLifeEvent } from '../rebalancer.ts';
 import { generateComplianceAuditReport } from '../reporting.ts';
 import { compareWhatIfScenario, DEFAULT_WHAT_IF_SCENARIOS } from '../whatIf.ts';
+import {
+  enforcePlanConstraints,
+  findBestPlacement,
+  resolveMaxSessionsPerDay,
+} from '../slotScheduler.ts';
 import { createDefaultAvailability, createDemoSnapshotState } from '../../integrations/cloudSync.ts';
 import type { SztabSession } from '../../types/sztab.ts';
 
@@ -193,5 +198,90 @@ describe('load forecast, rebalancer, whatIf, reporting & exporters', () => {
       (cfg) => demo.sessions.filter((s) => cfg.sportDirectives[s.sport].included),
     );
     expect(comparison.scenarioTss).toBeLessThan(comparison.baselineTss);
+  });
+
+  it('supports triple days (weekday lunch + 2x evening and weekend 3x anytime) and caps at 2 or 1', () => {
+    const demo = createDemoSnapshotState('2026-12-07'); // Mon Dec 7 .. Sun Dec 13
+    const tripleCfg = {
+      ...demo.config,
+      maxSessionsPerDay: 3 as const,
+      doubleDayAllowed: true,
+      availability: demo.config.availability.map((a) => ({ ...a, maxHours: 4.5 })),
+    };
+    expect(resolveMaxSessionsPerDay(tripleCfg)).toBe(3);
+
+    // Weekday triple: lunch + 2x evening staggered (only Monday open)
+    const monOnlyCfg = {
+      ...tripleCfg,
+      availability: tripleCfg.availability.map((a) =>
+        a.date === '2026-12-07' ? a : { ...a, maxHours: 0 },
+      ),
+    };
+    const monSessions: SztabSession[] = [];
+    for (const [idx, sport] of (['biegatak', 'fieldwork', 'cruxlab'] as const).entries()) {
+      const p = findBestPlacement(monOnlyCfg, monSessions, [], {
+        preferredDayOffsets: [0],
+        preferredSlots: idx === 0 ? ['lunch'] : ['evening'],
+        desiredDurationMin: 45,
+      });
+      expect(p).not.toBeNull();
+      expect(p!.date).toBe('2026-12-07');
+      monSessions.push(
+        makeSession({
+          id: `mon-${idx}`,
+          sport,
+          date: p!.date,
+          slot: p!.slot,
+          startTime: p!.startTime,
+          durationMin: p!.durationMin,
+        }),
+      );
+    }
+    expect(monSessions.map((s) => `${s.slot}@${s.startTime}`)).toEqual([
+      'lunch@12:30',
+      'evening@18:00',
+      'evening@19:30',
+    ]);
+
+    // Weekend triple: 3x anytime staggered 09:00 / 13:30 / 17:30 (only Saturday open)
+    const satOnlyCfg = {
+      ...tripleCfg,
+      availability: tripleCfg.availability.map((a) =>
+        a.date === '2026-12-12' ? a : { ...a, maxHours: 0 },
+      ),
+    };
+    const satSessions: SztabSession[] = [];
+    for (const [idx, sport] of (['biegatak', 'fieldwork', 'cruxlab'] as const).entries()) {
+      const p = findBestPlacement(satOnlyCfg, satSessions, [], {
+        preferredDayOffsets: [5],
+        preferredSlots: ['anytime'],
+        desiredDurationMin: 50,
+      });
+      expect(p).not.toBeNull();
+      expect(p!.date).toBe('2026-12-12');
+      satSessions.push(
+        makeSession({
+          id: `sat-${idx}`,
+          sport,
+          date: p!.date,
+          slot: p!.slot,
+          startTime: p!.startTime,
+          durationMin: p!.durationMin,
+        }),
+      );
+    }
+    expect(satSessions.map((s) => s.startTime)).toEqual(['09:00', '13:30', '17:30']);
+
+    // enforcePlanConstraints keeps 3 on a day for maxSessionsPerDay=3, caps at 2 for 2, and 1 for 1
+    const kept3 = enforcePlanConstraints(satSessions, tripleCfg, []);
+    expect(kept3.filter((s) => s.date === '2026-12-12')).toHaveLength(3);
+
+    const doubleCfg = { ...tripleCfg, maxSessionsPerDay: 2 as const, doubleDayAllowed: true };
+    const kept2 = enforcePlanConstraints(satSessions, doubleCfg, []);
+    expect(kept2.filter((s) => s.date === '2026-12-12')).toHaveLength(2);
+
+    const singleCfg = { ...tripleCfg, maxSessionsPerDay: 1 as const, doubleDayAllowed: false };
+    const kept1 = enforcePlanConstraints(satSessions, singleCfg, []);
+    expect(kept1.filter((s) => s.date === '2026-12-12')).toHaveLength(1);
   });
 });
