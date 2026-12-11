@@ -355,6 +355,9 @@ export default function App() {
               onUpdateSportDirective={(sport, patch) =>
                 store.updateSportDirective(sport, patch)
               }
+              onMoveTrackOrder={(trackId, dir) => store.moveTrackOrder(trackId, dir)}
+              onToggleTrackEnabled={(trackId) => store.toggleTrackEnabled(trackId)}
+              onUpdateTrackConfig={(trackId, patch) => store.updateTrackConfig(trackId, patch)}
               onSetFieldworkSubFocus={(focus) => store.setFieldworkSubFocus(focus)}
               onSetDoubleDayAllowed={(allowed) => {
                 if (allowed !== store.config.doubleDayAllowed) {
@@ -411,7 +414,9 @@ export default function App() {
               gcalClientIdConfigured={Boolean(store.localApiKeys?.gcalClientId)}
               gcalLastSyncAt={store.gcalLastSyncAt}
               stagedProposal={store.stagedProposal}
+              acceptanceLedger={store.acceptanceLedger}
               isNegotiating={store.isOrchestrating}
+              onRebalanceAroundSkipped={() => void store.rebalanceAroundSkipped()}
               intervalsEvents={store.intervalsEvents}
               intervalsEventsLoading={store.intervalsEventsLoading}
               onRefreshIntervalsEvents={() => void store.refreshIntervalsEvents()}
@@ -471,7 +476,12 @@ export default function App() {
               sessions={store.activeSessions}
               weekDates={weekDates}
               stagedProposal={store.stagedProposal}
+              acceptanceLedger={store.acceptanceLedger}
+              pendingMemoryCandidates={store.pendingMemoryCandidates}
               isNegotiating={store.isOrchestrating}
+              onRebalanceAroundSkipped={() => void store.rebalanceAroundSkipped()}
+              onConfirmPendingMemory={(id, fact) => store.confirmPendingMemory(id, fact)}
+              onDismissPendingMemory={(id) => store.dismissPendingMemory(id)}
               directorPrompt={store.config.directorPrompt}
               onSetDirectorPrompt={(text) => store.setDirectorPrompt(text)}
               onRunRoundTable={() => void store.runRoundTable()}
@@ -492,10 +502,13 @@ export default function App() {
           <div role="tabpanel" aria-labelledby="tab-memory">
             <MemoryBank
               memories={store.directorMemories}
+              pendingCandidates={store.pendingMemoryCandidates}
               syncing={store.memoriesSyncing}
               onAddMemory={(input) => store.addDirectorMemory(input)}
               onUpdateMemory={(id, patch) => store.updateDirectorMemory(id, patch)}
               onDeleteMemory={(id) => store.deleteDirectorMemory(id)}
+              onConfirmCandidate={(id, fact) => store.confirmPendingMemory(id, fact)}
+              onDismissCandidate={(id) => store.dismissPendingMemory(id)}
               onSyncCoachMemories={() => store.syncCoachMemories()}
             />
           </div>

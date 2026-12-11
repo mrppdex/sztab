@@ -9,6 +9,7 @@ import { getIrishBankHoliday, isWeekendIso } from '../engine/irishHolidays.ts';
 import { addDaysIso } from '../engine/loadForecast.ts';
 import { resolveSportDeepLink } from '../components/sportMeta.ts';
 import type {
+  AcceptanceStatus,
   CloudSyncStatus,
   DailyLoadPoint,
   DayAvailability,
@@ -17,6 +18,10 @@ import type {
   DirectorMemorySource,
   IntervalsPlannedEvent,
   OrchestrationConfig,
+  SharedCalendarSession,
+  SharedCalendarSnapshot,
+  SharedConfirmedMemory,
+  SztabAcceptanceLedger,
   SztabPersistedState,
   SztabSession,
   TimeSlot,
@@ -33,6 +38,9 @@ export const BIEGATAK_INTERVALS_EVENTS_CACHE_KEY = 'biegatak.intervalsEventsCach
 export const BIEGATAK_RUNTIME_CONFIG_KEY = 'biegatak.runtimeConfig.v1';
 export const FIELDWORK_ADAPTIVE_KEY = 'fieldwork.adaptive.v2';
 export const CRUXLAB_STORE_KEY = 'cruxlab_climbing_store_v1';
+export const SZTAB_ACCEPTANCE_LEDGER_KEY = 'sztab_acceptance_ledger_v1';
+export const SHARED_CALENDAR_KEY = 'paweldos.sharedCalendar.v1';
+export const SHARED_MEMORIES_KEY = 'paweldos.sharedMemories.v1';
 
 export function getMondayIso(refDate = new Date()): string {
   const d = new Date(Date.UTC(refDate.getUTCFullYear(), refDate.getUTCMonth(), refDate.getUTCDate()));
@@ -719,22 +727,104 @@ export function buildCruxlabWeekSessions(state: SztabPersistedState) {
   });
 }
 
-function mergeFieldworkWeekSchedule(
-  existing: Record<string, unknown> | undefined,
-  weekSchedule: Record<string, Record<string, unknown>>,
-  weekStartIso: string,
-): Record<string, unknown> {
-  const weekEndIso = addDaysIso(weekStartIso, 6);
-  const next: Record<string, unknown> = {};
-  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-    for (const [dateKey, entry] of Object.entries(existing)) {
-      // Keep entries outside the current orchestrated week
-      if (dateKey < weekStartIso || dateKey > weekEndIso) {
-        next[dateKey] = entry;
-      }
+export function readAcceptanceLedger(): SztabAcceptanceLedger {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(SZTAB_ACCEPTANCE_LEDGER_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeAcceptanceLedger(ledger: SztabAcceptanceLedger): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(SZTAB_ACCEPTANCE_LEDGER_KEY, JSON.stringify(ledger));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function buildSharedCalendarSnapshot(
+  state: SztabPersistedState,
+  ledger: SztabAcceptanceLedger = state.acceptanceLedger ?? readAcceptanceLedger(),
+): SharedCalendarSnapshot {
+  const proposalId = state.activeProposalId;
+  const sessions: SharedCalendarSession[] = state.sessions.map((s) => {
+    const entry = ledger[s.id];
+    const acceptanceStatus: AcceptanceStatus =
+      entry?.status ?? s.acceptanceStatus ?? 'pending';
+    const focusLabel = s.trackId
+      ? s.trackId.replace(/_/g, ' ')
+      : s.fieldworkClimbFocus
+        ? `${s.fieldworkPlanId || 'climb'}:${s.fieldworkClimbFocus}`
+        : s.fieldworkPlanId || s.category;
+    const specSummary = s.targetPace
+      ? `${s.distanceKm ? `${s.distanceKm}km · ` : ''}${s.targetPace}`
+      : s.exercises?.length
+        ? s.exercises.slice(0, 2).join(', ')
+        : s.subtitle || s.category;
+    return {
+      id: s.id,
+      ...(s.proposalId || proposalId ? { proposalId: s.proposalId || proposalId } : {}),
+      sport: s.sport,
+      ...(s.trackId ? { trackId: s.trackId } : {}),
+      date: s.date,
+      slot: s.slot,
+      startTime: s.startTime,
+      durationMin: s.durationMin,
+      title: s.title,
+      focusLabel,
+      intensity: s.intensity,
+      specSummary,
+      orchestratedBy: 'sztab',
+      acceptanceStatus,
+      status: acceptanceStatus,
+      ...(typeof s.completed === 'boolean' ? { completed: s.completed } : {}),
+      deepLink: s.deepLink || resolveSportDeepLink(s.sport),
+    };
+  });
+
+  return {
+    updatedAt: new Date().toISOString(),
+    weekStartIso: state.config.weekStartIso,
+    ...(proposalId ? { proposalId } : {}),
+    sessions,
+  };
+}
+
+export function writeSharedCalendarSnapshot(
+  state: SztabPersistedState,
+  ledger?: SztabAcceptanceLedger,
+): SharedCalendarSnapshot {
+  const snap = buildSharedCalendarSnapshot(state, ledger);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(SHARED_CALENDAR_KEY, JSON.stringify(snap));
+    } catch {
+      // Ignore storage errors
     }
   }
-  return { ...next, ...weekSchedule };
+  return snap;
+}
+
+export function writeSharedMemoriesMirror(memories: DirectorMemoryItem[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const payload: SharedConfirmedMemory[] = memories.map((m) => ({
+      id: m.id,
+      source: m.source,
+      category: m.category,
+      fact: m.fact,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+    }));
+    window.localStorage.setItem(SHARED_MEMORIES_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function writeCrossAppLocalMirrors(
@@ -742,17 +832,51 @@ export function writeCrossAppLocalMirrors(
 ): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   const approvedAt = state.lastApprovedAt ?? new Date().toISOString();
+  const proposalId =
+    state.activeProposalId || `sztab-prop-${state.config.weekStartIso}-${Date.now()}`;
 
   const runSessions = state.sessions.filter((s) => s.sport === 'biegatak');
   const strengthSessions = state.sessions.filter((s) => s.sport === 'fieldwork');
   const climbSessions = state.sessions.filter((s) => s.sport === 'cruxlab');
 
+  // Initialize / preserve acceptance ledger for pushed sessions
+  const existingLedger = {
+    ...readAcceptanceLedger(),
+    ...(state.acceptanceLedger || {}),
+  };
+  const nextLedger: SztabAcceptanceLedger = { ...existingLedger };
+  for (const s of state.sessions) {
+    const prev = nextLedger[s.id];
+    if (!prev || prev.proposalId !== proposalId) {
+      nextLedger[s.id] = {
+        sessionId: s.id,
+        proposalId,
+        sport: s.sport,
+        date: s.date,
+        status: s.acceptanceStatus === 'accepted' || s.acceptanceStatus === 'rejected' ? s.acceptanceStatus : 'pending',
+        decidedAt: s.decidedAt || approvedAt,
+      };
+    }
+  }
+  writeAcceptanceLedger(nextLedger);
+
+  const btDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
+  for (const s of runSessions) {
+    btDecisions[s.id] = nextLedger[s.id]?.status ?? 'pending';
+  }
+  const fwDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
+  for (const s of strengthSessions) {
+    fwDecisions[s.date] = nextLedger[s.id]?.status ?? 'pending';
+  }
+
   try {
-    // 1. Legacy SZTAB mirror keys
+    // 1. Legacy SZTAB mirror keys (with proposalId & pending status)
     window.localStorage.setItem(
       BIEGATAK_MIRROR_KEY,
       JSON.stringify({
         orchestratedBy: 'sztab',
+        proposalId,
+        acceptanceStatus: 'pending',
         weekStartIso: state.config.weekStartIso,
         priorityTier: state.config.sportDirectives.biegatak.priorityTier,
         syncedAt: approvedAt,
@@ -763,6 +887,8 @@ export function writeCrossAppLocalMirrors(
       FIELDWORK_MIRROR_KEY,
       JSON.stringify({
         orchestratedBy: 'sztab',
+        proposalId,
+        acceptanceStatus: 'pending',
         weekStartIso: state.config.weekStartIso,
         subFocus: state.config.fieldworkSubFocus,
         priorityTier: state.config.sportDirectives.fieldwork.priorityTier,
@@ -774,6 +900,8 @@ export function writeCrossAppLocalMirrors(
       CRUXLAB_MIRROR_KEY,
       JSON.stringify({
         orchestratedBy: 'sztab',
+        proposalId,
+        acceptanceStatus: 'pending',
         weekStartIso: state.config.weekStartIso,
         priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
         syncedAt: approvedAt,
@@ -781,70 +909,69 @@ export function writeCrossAppLocalMirrors(
       }),
     );
 
-    // 2. Patch BiegaTak's actual localStorage coachStore
+    // 2. Non-destructive pending proposal in BiegaTak's localStorage coachStore
     try {
       const rawBt = window.localStorage.getItem(BIEGATAK_COACH_STORE_KEY);
       const btStore = rawBt ? JSON.parse(rawBt) : {};
       if (btStore && typeof btStore === 'object') {
-        btStore.orchestratedPlan = buildBiegatakOrchestratedPlan(state);
+        btStore.pendingSztabPlan = {
+          ...buildBiegatakOrchestratedPlan(state),
+          proposalId,
+          pushedAt: approvedAt,
+          decisions: btDecisions,
+        };
         window.localStorage.setItem(BIEGATAK_COACH_STORE_KEY, JSON.stringify(btStore));
       }
     } catch {
       // Ignore BiegaTak local store parse errors
     }
 
-    // 3. Patch Fieldwork's actual localStorage adaptive state
+    // 3. Non-destructive pending proposal in Fieldwork's localStorage adaptive state
     try {
       const rawFw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
       const fwState = rawFw ? JSON.parse(rawFw) : {};
       if (fwState && typeof fwState === 'object') {
-        fwState.orchestratedSchedule = mergeFieldworkWeekSchedule(
-          fwState.orchestratedSchedule,
-          buildFieldworkOrchestratedSchedule(state),
-          state.config.weekStartIso,
-        );
+        fwState.pendingSztabProposal = {
+          proposalId,
+          weekStartIso: state.config.weekStartIso,
+          pushedAt: approvedAt,
+          schedule: buildFieldworkOrchestratedSchedule(state),
+          decisions: fwDecisions,
+        };
         window.localStorage.setItem(FIELDWORK_ADAPTIVE_KEY, JSON.stringify(fwState));
       }
     } catch {
       // Ignore Fieldwork local store parse errors
     }
 
-    // 4. Patch CruxLab's actual localStorage store if activePlan exists
+    // 4. Non-destructive pending proposal in CruxLab's localStorage store
     try {
       const rawCx = window.localStorage.getItem(CRUXLAB_STORE_KEY);
-      const cxStore = rawCx ? JSON.parse(rawCx) : null;
-      if (cxStore && typeof cxStore === 'object' && cxStore.activePlan?.weeks?.length) {
-        const cxSessions = buildCruxlabWeekSessions(state);
-        cxStore.activePlan = {
-          ...cxStore.activePlan,
-          orchestratedMeta: {
-            orchestratedBy: 'sztab',
-            priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
-            rationale:
-              state.config.directorPrompt?.trim() ||
-              `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
-            syncedAt: approvedAt,
-          },
-          weeks: cxStore.activePlan.weeks.map((wk: any, i: number) =>
-            i === 0
-              ? {
-                  ...wk,
-                  startDate: state.config.weekStartIso,
-                  sessions: cxSessions,
-                }
-              : wk,
-          ),
+      const cxStore = rawCx ? JSON.parse(rawCx) : {};
+      if (cxStore && typeof cxStore === 'object') {
+        const cxSessions = buildCruxlabWeekSessions(state).map((cs) => ({
+          ...cs,
+          acceptanceStatus: nextLedger[cs.id]?.status ?? 'pending',
+        }));
+        cxStore.pendingSztabProposal = {
+          proposalId,
+          weekStartIso: state.config.weekStartIso,
+          pushedAt: approvedAt,
+          priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
+          rationale:
+            state.config.directorPrompt?.trim() ||
+            `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
+          sessions: cxSessions,
         };
         cxStore.updatedAt = Date.now();
-        cxStore.sectionTimestamps = {
-          ...(cxStore.sectionTimestamps || {}),
-          activePlan: Date.now(),
-        };
         window.localStorage.setItem(CRUXLAB_STORE_KEY, JSON.stringify(cxStore));
       }
     } catch {
       // Ignore CruxLab local store parse errors
     }
+
+    // 5. Write unified paweldos.sharedCalendar.v1 snapshot
+    writeSharedCalendarSnapshot({ ...state, activeProposalId: proposalId }, nextLedger);
   } catch {
     // Ignore storage errors
   }
@@ -1162,33 +1289,62 @@ export async function saveCloudSecrets(
   if (!user) {
     return { ok: false, savedKeys: [], error: 'Sign in to PAWEL-DOS Cloud Sync to save secrets.' };
   }
-  const payload: Record<string, string> = {};
-  if (keys.deepseek !== undefined) payload.deepseek_api_key = keys.deepseek.trim();
-  if (keys.gemini !== undefined) payload.gemini_api_key = keys.gemini.trim();
-  if (keys.gcalClientId !== undefined) payload.google_calendar_client_id = keys.gcalClientId.trim();
-  if (keys.intervalsApiKey !== undefined) payload.intervals_api_key = keys.intervalsApiKey.trim();
-  if (keys.intervalsAthleteId !== undefined) payload.intervals_athlete_id = keys.intervalsAthleteId.trim();
+  const putPayload: Record<string, string> = {};
+  const deleteKeys: string[] = [];
 
-  const savedKeys = Object.keys(payload);
+  const handleField = (secretName: string, val: string | undefined) => {
+    if (val === undefined) return;
+    const trimmed = val.trim();
+    if (trimmed) {
+      putPayload[secretName] = trimmed;
+    } else {
+      deleteKeys.push(secretName);
+    }
+  };
+
+  handleField('deepseek_api_key', keys.deepseek);
+  handleField('gemini_api_key', keys.gemini);
+  handleField('google_calendar_client_id', keys.gcalClientId);
+  handleField('intervals_api_key', keys.intervalsApiKey);
+  handleField('intervals_athlete_id', keys.intervalsAthleteId);
+
+  const savedKeys = [...Object.keys(putPayload), ...deleteKeys];
   if (savedKeys.length === 0) {
     return { ok: true, savedKeys: [] };
   }
 
   const fetchFn = deps.fetchImpl ?? fetch;
   try {
-    const res = await fetchFn('/api/sync/secrets', {
-      method: 'PUT',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ secrets: payload }),
-    });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-      return {
-        ok: false,
-        savedKeys: [],
-        error: errBody?.error || `Cloud vault returned HTTP ${res.status}`,
-      };
+    if (Object.keys(putPayload).length > 0) {
+      const res = await fetchFn('/api/sync/secrets', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secrets: putPayload }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        return {
+          ok: false,
+          savedKeys: [],
+          error: errBody?.error || `Cloud vault returned HTTP ${res.status}`,
+        };
+      }
+    }
+    for (const delKey of deleteKeys) {
+      const res = await fetchFn(`/api/sync/secrets?key=${encodeURIComponent(delKey)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (!res.ok && res.status !== 404) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        return {
+          ok: false,
+          savedKeys: [],
+          error: errBody?.error || `Cloud vault delete returned HTTP ${res.status}`,
+        };
+      }
     }
     return { ok: true, savedKeys };
   } catch (err) {
@@ -1246,6 +1402,18 @@ async function pushApprovedPlanToSiblingAppsCloud(
     }
   };
 
+  const proposalId =
+    state.activeProposalId || `sztab-prop-${state.config.weekStartIso}-${nowMs}`;
+  const ledger = state.acceptanceLedger ?? readAcceptanceLedger();
+  const btDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
+  for (const s of state.sessions.filter((x) => x.sport === 'biegatak')) {
+    btDecisions[s.id] = ledger[s.id]?.status ?? 'pending';
+  }
+  const fwDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
+  for (const s of state.sessions.filter((x) => x.sport === 'fieldwork')) {
+    fwDecisions[s.date] = ledger[s.id]?.status ?? 'pending';
+  }
+
   await Promise.all([
     patchRemoteAppState('biegatak', (remoteState) => ({
       ...remoteState,
@@ -1253,7 +1421,12 @@ async function pushApprovedPlanToSiblingAppsCloud(
       updatedAt: nowMs,
       coachStore: {
         ...(remoteState.coachStore || {}),
-        orchestratedPlan: buildBiegatakOrchestratedPlan(state),
+        pendingSztabPlan: {
+          ...buildBiegatakOrchestratedPlan(state),
+          proposalId,
+          pushedAt: nowIso,
+          decisions: btDecisions,
+        },
       },
     })),
     patchRemoteAppState('fieldwork', (remoteState) => ({
@@ -1262,43 +1435,33 @@ async function pushApprovedPlanToSiblingAppsCloud(
       updatedAt: nowMs,
       adaptive: {
         ...(remoteState.adaptive || { version: 2 }),
-        orchestratedSchedule: mergeFieldworkWeekSchedule(
-          remoteState.adaptive?.orchestratedSchedule,
-          buildFieldworkOrchestratedSchedule(state),
-          state.config.weekStartIso,
-        ),
+        pendingSztabProposal: {
+          proposalId,
+          weekStartIso: state.config.weekStartIso,
+          pushedAt: nowIso,
+          schedule: buildFieldworkOrchestratedSchedule(state),
+          decisions: fwDecisions,
+        },
       },
     })),
     patchRemoteAppState('cruxlab', (remoteState) => {
-      if (!remoteState.activePlan?.weeks?.length) return null;
-      const cxSessions = buildCruxlabWeekSessions(state);
+      const cxSessions = buildCruxlabWeekSessions(state).map((cs) => ({
+        ...cs,
+        acceptanceStatus: ledger[cs.id]?.status ?? 'pending',
+      }));
       return {
         ...remoteState,
         app: 'cruxlab',
         updatedAt: nowMs,
-        sectionTimestamps: {
-          ...(remoteState.sectionTimestamps || {}),
-          activePlan: nowMs,
-        },
-        activePlan: {
-          ...remoteState.activePlan,
-          orchestratedMeta: {
-            orchestratedBy: 'sztab',
-            priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
-            rationale:
-              state.config.directorPrompt?.trim() ||
-              `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
-            syncedAt: state.lastApprovedAt ?? nowIso,
-          },
-          weeks: remoteState.activePlan.weeks.map((wk: any, i: number) =>
-            i === 0
-              ? {
-                  ...wk,
-                  startDate: state.config.weekStartIso,
-                  sessions: cxSessions,
-                }
-              : wk,
-          ),
+        pendingSztabProposal: {
+          proposalId,
+          weekStartIso: state.config.weekStartIso,
+          pushedAt: nowIso,
+          priorityTier: state.config.sportDirectives.cruxlab.priorityTier,
+          rationale:
+            state.config.directorPrompt?.trim() ||
+            `SZTAB orchestrated ${cxSessions.length} climbing session(s).`,
+          sessions: cxSessions,
         },
       };
     }),
@@ -1924,8 +2087,8 @@ export async function syncCrossCoachMemories(
   let btStore: any = null;
   let fwAdaptive: any = null;
   let fwCheckin: any = null;
-  let fwHistory: any[] = [];
   let cxStore: any = null;
+  let sharedMemories: any[] = [];
 
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
@@ -1947,17 +2110,17 @@ export async function syncCrossCoachMemories(
       // Ignore parse errors
     }
     try {
-      const raw = window.localStorage.getItem('fieldwork.coachHistory');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) fwHistory = parsed;
-      }
+      const raw = window.localStorage.getItem(CRUXLAB_STORE_KEY);
+      if (raw) cxStore = JSON.parse(raw);
     } catch {
       // Ignore parse errors
     }
     try {
-      const raw = window.localStorage.getItem(CRUXLAB_STORE_KEY);
-      if (raw) cxStore = JSON.parse(raw);
+      const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) sharedMemories = parsed;
+      }
     } catch {
       // Ignore parse errors
     }
@@ -1982,7 +2145,6 @@ export async function syncCrossCoachMemories(
   if (btCloud?.state?.coachStore) btStore = btCloud.state.coachStore;
   if (fwCloud?.state?.adaptive) fwAdaptive = fwCloud.state.adaptive;
   if (fwCloud?.state?.checkin) fwCheckin = fwCloud.state.checkin;
-  if (Array.isArray(fwCloud?.state?.coachHistory)) fwHistory = fwCloud.state.coachHistory;
   if (cxCloud?.state && typeof cxCloud.state === 'object') cxStore = cxCloud.state;
 
   // 1. BiegaTak Coach memories + physiology
@@ -2039,13 +2201,19 @@ export async function syncCrossCoachMemories(
       );
     }
   }
-  const fwAssistantNotes = fwHistory
-    .filter((h: any) => h?.role === 'assistant' && typeof h?.content === 'string' && h.content.trim().length > 15)
-    .slice(-3);
-  fwAssistantNotes.forEach((h: any, idx: number) => {
-    const key = h.id ? `fw-note-${h.id}` : `fw-note-${idx}-${String(h.content).trim().slice(0, 24)}`;
-    pushHarvested('fieldwork', 'coach_note', String(h.content).trim().slice(0, 260), key, h.createdAt);
-  });
+  if (Array.isArray(fwAdaptive?.coachMemories)) {
+    for (const m of fwAdaptive.coachMemories) {
+      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
+      const key = m.id ? `fw-mem-${m.id}` : `fw-mem-${m.fact.trim().slice(0, 32)}`;
+      pushHarvested(
+        'fieldwork',
+        mapBiegatakMemoryCategory(m.category),
+        m.fact.trim(),
+        key,
+        m.createdAt,
+      );
+    }
+  }
 
   // 3. CruxLab athlete injury notes, equipment, readiness & coach notes
   if (typeof cxStore?.athlete?.injuryNotes === 'string' && cxStore.athlete.injuryNotes.trim()) {
@@ -2081,14 +2249,36 @@ export async function syncCrossCoachMemories(
       );
     }
   }
-  if (Array.isArray(cxStore?.coachHistory)) {
-    cxStore.coachHistory
-      .filter((h: any) => h?.role === 'assistant' && typeof h?.content === 'string' && h.content.trim().length > 15)
-      .slice(-3)
-      .forEach((h: any, idx: number) => {
-        const key = h.id ? `cx-note-${h.id}` : `cx-note-${idx}-${String(h.content).trim().slice(0, 24)}`;
-        pushHarvested('cruxlab', 'coach_note', String(h.content).trim().slice(0, 260), key, h.createdAt);
-      });
+  if (Array.isArray(cxStore?.coachMemories)) {
+    for (const m of cxStore.coachMemories) {
+      if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
+      const key = m.id ? `cx-mem-${m.id}` : `cx-mem-${m.fact.trim().slice(0, 32)}`;
+      pushHarvested(
+        'cruxlab',
+        mapBiegatakMemoryCategory(m.category),
+        m.fact.trim(),
+        key,
+        m.createdAt,
+      );
+    }
+  }
+
+  // 3b. Confirmed cross-app shared memories mirror (paweldos.sharedMemories.v1)
+  for (const m of sharedMemories) {
+    if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
+    const src = String(m.source || '').toLowerCase();
+    const mappedSource: DirectorMemorySource =
+      src === 'biegatak' || src === 'fieldwork' || src === 'cruxlab' || src === 'athlete' || src === 'director'
+        ? (src as DirectorMemorySource)
+        : 'director';
+    const key = m.id ? `shared-mem-${m.id}` : `shared-mem-${m.fact.trim().slice(0, 32)}`;
+    pushHarvested(
+      mappedSource,
+      mapBiegatakMemoryCategory(m.category),
+      m.fact.trim(),
+      key,
+      m.createdAt,
+    );
   }
 
   // 4. Cross-app peer notes targeted at SZTAB
@@ -2116,4 +2306,180 @@ export async function syncCrossCoachMemories(
     memories: merged,
     addedCount: Math.max(0, merged.length - prevCount),
   };
+}
+
+export async function hydrateAcceptanceStatus(
+  state: SztabPersistedState,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  acceptanceLedger: SztabAcceptanceLedger;
+  sessions: SztabSession[];
+  changed: boolean;
+}> {
+  const ledger: SztabAcceptanceLedger = {
+    ...readAcceptanceLedger(),
+    ...(state.acceptanceLedger || {}),
+  };
+
+  const applyDecision = (
+    sessionId: string,
+    status: 'pending' | 'accepted' | 'rejected',
+    decidedAt?: string,
+    proposalId?: string,
+  ) => {
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    if (!sess) return;
+    const targetProposalId = proposalId || state.activeProposalId || sess.proposalId || '';
+    const existing = ledger[sessionId];
+    const nextTs = Date.parse(decidedAt || '') || 0;
+    const prevTs = Date.parse(existing?.decidedAt || '') || 0;
+    if (
+      !existing ||
+      (existing.proposalId === targetProposalId &&
+        status !== 'pending' &&
+        (existing.status === 'pending' || nextTs >= prevTs))
+    ) {
+      ledger[sessionId] = {
+        sessionId,
+        proposalId: targetProposalId,
+        sport: sess.sport,
+        date: sess.date,
+        status,
+        decidedAt: decidedAt || new Date().toISOString(),
+      };
+    }
+  };
+
+  // 1. Read local sibling stores
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const btRaw = window.localStorage.getItem(BIEGATAK_COACH_STORE_KEY);
+      const bt = btRaw ? JSON.parse(btRaw) : null;
+      const pendingBt = bt?.pendingSztabPlan;
+      if (pendingBt?.decisions && typeof pendingBt.decisions === 'object') {
+        for (const [sid, st] of Object.entries(pendingBt.decisions)) {
+          if (st === 'accepted' || st === 'rejected' || st === 'pending') {
+            applyDecision(sid, st, pendingBt.pushedAt, pendingBt.proposalId);
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      const fwRaw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
+      const fw = fwRaw ? JSON.parse(fwRaw) : null;
+      const pendingFw = fw?.pendingSztabProposal;
+      if (pendingFw?.decisions && typeof pendingFw.decisions === 'object') {
+        for (const [dateIso, st] of Object.entries(pendingFw.decisions)) {
+          if (st === 'accepted' || st === 'rejected' || st === 'pending') {
+            const match = state.sessions.find((s) => s.sport === 'fieldwork' && s.date === dateIso);
+            if (match) applyDecision(match.id, st, pendingFw.pushedAt, pendingFw.proposalId);
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      const cxRaw = window.localStorage.getItem(CRUXLAB_STORE_KEY);
+      const cx = cxRaw ? JSON.parse(cxRaw) : null;
+      const pendingCx = cx?.pendingSztabProposal;
+      if (Array.isArray(pendingCx?.sessions)) {
+        for (const cs of pendingCx.sessions) {
+          if (cs?.id && (cs.acceptanceStatus === 'accepted' || cs.acceptanceStatus === 'rejected')) {
+            applyDecision(cs.id, cs.acceptanceStatus, cs.decidedAt || pendingCx.pushedAt, pendingCx.proposalId);
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 2. Best-effort cloud fetch for sibling states & plan_acceptance notes
+  if (typeof fetchImpl === 'function') {
+    const [btCloud, fwCloud, cxCloud, ctxCloud] = await Promise.all([
+      fetchImpl('/api/sync/state/biegatak', { method: 'GET', credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetchImpl('/api/sync/state/fieldwork', { method: 'GET', credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetchImpl('/api/sync/state/cruxlab', { method: 'GET', credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetchImpl('/api/coach/context?app=sztab&days=14', { method: 'GET', credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
+
+    const btPending = btCloud?.state?.coachStore?.pendingSztabPlan;
+    if (btPending?.decisions && typeof btPending.decisions === 'object') {
+      for (const [sid, st] of Object.entries(btPending.decisions)) {
+        if (st === 'accepted' || st === 'rejected') {
+          applyDecision(sid, st, btPending.pushedAt, btPending.proposalId);
+        }
+      }
+    }
+
+    const fwPending = fwCloud?.state?.adaptive?.pendingSztabProposal;
+    if (fwPending?.decisions && typeof fwPending.decisions === 'object') {
+      for (const [dateIso, st] of Object.entries(fwPending.decisions)) {
+        if (st === 'accepted' || st === 'rejected') {
+          const match = state.sessions.find((s) => s.sport === 'fieldwork' && s.date === dateIso);
+          if (match) applyDecision(match.id, st, fwPending.pushedAt, fwPending.proposalId);
+        }
+      }
+    }
+
+    const cxPending = cxCloud?.state?.pendingSztabProposal;
+    if (Array.isArray(cxPending?.sessions)) {
+      for (const cs of cxPending.sessions) {
+        if (cs?.id && (cs.acceptanceStatus === 'accepted' || cs.acceptanceStatus === 'rejected')) {
+          applyDecision(cs.id, cs.acceptanceStatus, cs.decidedAt || cxPending.pushedAt, cxPending.proposalId);
+        }
+      }
+    }
+
+    if (Array.isArray(ctxCloud?.activePeerNotes)) {
+      for (const note of ctxCloud.activePeerNotes) {
+        const ctx = note?.context;
+        if (ctx?.kind === 'plan_acceptance' && ctx?.decisions && typeof ctx.decisions === 'object') {
+          for (const [key, st] of Object.entries(ctx.decisions as Record<string, unknown>)) {
+            if (st !== 'accepted' && st !== 'rejected') continue;
+            const match =
+              state.sessions.find((s) => s.id === key) ??
+              state.sessions.find((s) => s.date === key && s.sport === String(note.from_app || '').toLowerCase());
+            if (match) {
+              applyDecision(match.id, st, note.created_at, typeof ctx.proposalId === 'string' ? ctx.proposalId : undefined);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  writeAcceptanceLedger(ledger);
+  let changed = false;
+  const sessions = state.sessions.map((s) => {
+    const entry = ledger[s.id];
+    if (!entry) return s;
+    if (s.acceptanceStatus !== entry.status || s.decidedAt !== entry.decidedAt) {
+      changed = true;
+      return {
+        ...s,
+        proposalId: entry.proposalId || s.proposalId,
+        acceptanceStatus: entry.status,
+        decidedAt: entry.decidedAt,
+      };
+    }
+    return s;
+  });
+
+  if (changed) {
+    writeSharedCalendarSnapshot({ ...state, sessions }, ledger);
+  }
+
+  return { acceptanceLedger: ledger, sessions, changed };
 }

@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  enforceRunningPaceCeiling,
   proposeBiegatakSessions,
   validateBiegatakWorkoutSteps,
 } from '../biegatakAdapter.ts';
 import { proposeCruxlabSessions } from '../cruxlabAdapter.ts';
-import { extractJsonObject, runDirectorRoundTable } from '../directorHarness.ts';
+import {
+  allocateSlotDirectives,
+  extractJsonObject,
+  runDirectorRoundTable,
+} from '../directorHarness.ts';
 import {
   filterToFieldworkLibrary,
   loadFieldworkExerciseLibrary,
@@ -111,7 +116,7 @@ describe('domain adapters & director round-table', () => {
     }
   });
 
-  it('uses DeepSeek AI to orchestrate full plan and enforces hard constraints on AI output', async () => {
+  it('delegates Pass 1 slot directives to specialist DeepSeek coach without overwriting specialist paces', async () => {
     const demo = createDemoSnapshotState('2026-12-07');
     const cfg = {
       ...demo.config,
@@ -133,11 +138,11 @@ describe('domain adapters & director round-table', () => {
       },
     };
 
-    const directorPayloads: any[] = [];
-    const mockFetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
-      const bodyStr = String(init?.body || '');
-      if (bodyStr.includes('Head-Coach Director of SZTAB')) {
-        directorPayloads.push(JSON.parse(bodyStr));
+    const specialistPayloads: any[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('api.deepseek.com')) {
+        const bodyStr = String(init?.body || '{}');
+        specialistPayloads.push(JSON.parse(bodyStr));
         return {
           ok: true,
           json: async () => ({
@@ -145,71 +150,31 @@ describe('domain adapters & director round-table', () => {
               {
                 message: {
                   content: JSON.stringify({
-                    summary: 'AI Director scheduled 2 focused runs and 1 strength session around lunch and evening windows.',
-                    negotiation: [
-                      {
-                        round: 2,
-                        speaker: 'director',
-                        stance: 'approve',
-                        message: 'Balanced Tuesday lunch threshold with Friday evening strength.',
-                      },
-                    ],
+                    note: 'BiegaTak Coach Harness prescribed 2 runs.',
                     sessions: [
                       {
-                        id: 'ai-run-1',
-                        sport: 'biegatak',
                         date: '2026-12-08',
                         slot: 'lunch',
-                        startTime: '12:30',
-                        durationMin: 75, // Exceeds 60m lunch cap -> enforcer should clamp to <=60m
-                        title: 'AI Threshold Cruise',
+                        durationMin: 45,
+                        title: 'Specialist Threshold Cruise',
                         category: 'threshold',
                         intensity: 'high',
                         rpe: 7,
-                        rationale: 'Lunch tempo.',
-                        systemLoad: { totalTss: 70 },
+                        rationale: 'Prescribed by BiegaTak specialist.',
+                        intervalsSteps: [
+                          { type: 'warmup', durationSec: 600, targetHrZone: '75-85% LTHR', description: 'Warmup' },
+                          { type: 'work', durationSec: 1200, targetPace: '5:15/km', description: 'Cruise' },
+                        ],
                       },
                       {
-                        id: 'ai-run-2',
-                        sport: 'biegatak',
                         date: '2026-12-13',
                         slot: 'anytime',
-                        startTime: '09:30',
-                        durationMin: 60,
-                        title: 'AI Sunday Aerobic Run',
-                        category: 'easy_run',
+                        durationMin: 75,
+                        title: 'Specialist Aerobic Long Run',
+                        category: 'long_run',
                         intensity: 'low',
                         rpe: 4,
                         rationale: 'Sunday anytime run.',
-                        systemLoad: { totalTss: 50 },
-                      },
-                      {
-                        id: 'ai-fw-1',
-                        sport: 'fieldwork',
-                        date: '2026-12-11',
-                        slot: 'evening',
-                        startTime: '18:30',
-                        durationMin: 45,
-                        title: 'Library-Filtered Strength',
-                        category: 'strength_upper',
-                        intensity: 'moderate',
-                        rpe: 6,
-                        exercises: ['Trap Bar Deadlift 3x5', 'Push-up (4x10)', 'Seated band row (4x12)'],
-                        rationale: 'Non-library exercise should be stripped.',
-                        systemLoad: { totalTss: 42 },
-                      },
-                      {
-                        id: 'ai-climb-should-drop',
-                        sport: 'cruxlab', // Excluded -> enforcer must drop
-                        date: '2026-12-09',
-                        slot: 'evening',
-                        startTime: '18:30',
-                        durationMin: 60,
-                        title: 'Should Be Dropped',
-                        category: 'bouldering',
-                        intensity: 'moderate',
-                        rpe: 6,
-                        rationale: 'Excluded sport',
                       },
                     ],
                   }),
@@ -219,7 +184,6 @@ describe('domain adapters & director round-table', () => {
           }),
         };
       }
-      // BiegaTak / Fieldwork inner calls fall back to deterministic harnesses cleanly
       return { ok: false, status: 503, text: async () => 'mock fallback' };
     });
 
@@ -231,23 +195,13 @@ describe('domain adapters & director round-table', () => {
       mockFetch as unknown as typeof fetch,
     );
 
-    const reqBody = directorPayloads[0];
-    expect(reqBody).toBeDefined();
-    expect(reqBody.max_tokens).toBe(393216);
-    expect(reqBody.messages[1].content).toContain('Keep Wednesday off for travel');
-    expect(reqBody.messages[1].content).toContain('fieldworkExerciseLibrary');
-    expect(proposal.negotiationTrace[0].message).toContain('Keep Wednesday off for travel');
-
+    expect(specialistPayloads.length).toBeGreaterThan(0);
+    expect(specialistPayloads[0].messages[1].content).toContain('assignedSlots');
+    expect(specialistPayloads[0].messages[1].content).toContain('Keep Wednesday off for travel');
     expect(proposal.aiUsed).toBe(true);
-    expect(proposal.aiModelUsed).toBe('deepseek-chat');
-    expect(proposal.summary).toContain('AI Director scheduled');
     expect(proposal.proposedSessions.some((s) => s.sport === 'cruxlab')).toBe(false);
-    const lunchRun = proposal.proposedSessions.find((s) => s.id === 'ai-run-1')!;
-    expect(lunchRun.durationMin).toBeLessThanOrEqual(60);
-    const fwSession = proposal.proposedSessions.find((s) => s.sport === 'fieldwork')!;
-    expect(fwSession.exercises?.some((e) => e.includes('Trap Bar'))).toBe(false);
-    expect(fwSession.exercises?.some((e) => e.includes('Push-up'))).toBe(true);
-    expect(fwSession.exerciseIds?.length).toBeGreaterThan(0);
+    const run1 = proposal.proposedSessions.find((s) => s.title.includes('Specialist Threshold'));
+    expect(run1?.targetPace).toBe('5:15/km');
   });
 
   it('reports explicit fallback reason when DeepSeek is selected without an API key', async () => {
@@ -292,7 +246,7 @@ describe('domain adapters & director round-table', () => {
     expect(parsed?.sessions?.[0]?.title).toBe('Easy Run');
   });
 
-  it('reports finish_reason truncation diagnostic when DeepSeek hits max_tokens', async () => {
+  it('falls back cleanly to deterministic physiology when DeepSeek returns truncated JSON', async () => {
     const demo = createDemoSnapshotState('2026-12-07');
     const cfg = {
       ...demo.config,
@@ -318,7 +272,7 @@ describe('domain adapters & director round-table', () => {
       mockFetch as unknown as typeof fetch,
     );
     expect(proposal.aiUsed).toBe(false);
-    expect(proposal.aiFallbackReason).toContain('truncated at max_tokens');
+    expect(proposal.proposedSessions.length).toBeGreaterThan(0);
   });
 
   it('preserves target weekly hours by shifting lunch-capped shortfall onto anytime/evening sessions', async () => {
@@ -400,11 +354,24 @@ describe('domain adapters & director round-table', () => {
         },
       ],
       'Threshold Run',
+      {
+        vdot: 49,
+        physiology: { lthr: 172, easyHrCapPctLthr: 90, thresholdPaceMps: 3.92 },
+      },
     );
     expect(validated.steps[0].targetHrZone).toContain('% LTHR');
     expect(validated.steps[0].targetPace).toBeUndefined();
     expect(validated.steps[1].targetPace).toBe('4:15/km');
     expect(validated.steps[1].targetHrZone).toBeUndefined();
+
+    // Enforce Hard Pace Ceiling when profile threshold is slower than requested pace
+    const ceiling = enforceRunningPaceCeiling(
+      [{ type: 'work', durationSec: 1200, targetPace: '3:50/km', description: 'Too fast' }],
+      'threshold',
+      { vdot: 36, physiology: { lthr: 170, easyHrCapPctLthr: 86, thresholdPaceMps: 3.15 } },
+    );
+    expect(ceiling.warnings.length).toBeGreaterThan(0);
+    expect(ceiling.steps[0].targetPace).not.toBe('3:50/km');
 
     // Mock window.localStorage with BiegaTak memories
     const storeMap = new Map<string, string>();
@@ -506,7 +473,7 @@ describe('domain adapters & director round-table', () => {
     }
   });
 
-  it('forwards previousProposedSessions and revisionFeedback in revision mode and includes CruxLab drills', async () => {
+  it('forwards revisionFeedback in revision mode, includes CruxLab drills, and delegates ordered multi-focus slots', async () => {
     const demo = createDemoSnapshotState('2026-12-07');
     const cfg = {
       ...demo.config,
@@ -514,52 +481,7 @@ describe('domain adapters & director round-table', () => {
       aiModel: 'deepseek-chat',
     };
 
-    const capturedBodies: any[] = [];
-    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
-      if (String(url).includes('api.deepseek.com')) {
-        const body = JSON.parse(String(init?.body || '{}'));
-        capturedBodies.push(body);
-        return {
-          ok: true,
-          json: async () => ({
-            choices: [
-              {
-                finish_reason: 'stop',
-                message: {
-                  content: JSON.stringify({
-                    summary: 'Revised plan per athlete feedback.',
-                    negotiation: [
-                      {
-                        round: 2,
-                        speaker: 'director',
-                        stance: 'approve',
-                        message: 'Applied revision feedback.',
-                      },
-                    ],
-                    sessions: [
-                      {
-                        id: 'rev-run-1',
-                        sport: 'biegatak',
-                        date: '2026-12-08',
-                        slot: 'lunch',
-                        startTime: '12:30',
-                        durationMin: 45,
-                        title: 'Easy Aerobic Run',
-                        category: 'easy_run',
-                        intensity: 'low',
-                        rpe: 4,
-                        rationale: 'Moved per feedback.',
-                      },
-                    ],
-                  }),
-                },
-              },
-            ],
-          }),
-        };
-      }
-      return { ok: false, status: 503, text: async () => 'fallback' };
-    });
+    const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 503, text: async () => 'fallback' });
 
     const proposal = await runDirectorRoundTable(
       cfg,
@@ -573,12 +495,6 @@ describe('domain adapters & director round-table', () => {
       },
     );
 
-    const directorCall = capturedBodies.find((b) =>
-      String(b.messages?.[0]?.content || '').includes('REVISION MODE'),
-    );
-    expect(directorCall).toBeDefined();
-    expect(directorCall.messages[1].content).toContain('Swap Tuesday threshold to Wednesday easy run');
-    expect(directorCall.messages[1].content).toContain('currentProposedPlan');
     expect(
       proposal.negotiationTrace.some((t) =>
         t.message.includes('Swap Tuesday threshold to Wednesday easy run'),
@@ -600,67 +516,39 @@ describe('domain adapters & director round-table', () => {
     expect(run?.targetHrZone).toBeTruthy();
     expect(run?.intervalsSteps?.length).toBeGreaterThan(0);
     expect(run?.orchestratedBy).toBe('sztab');
+
+    // Pass 1 ordered tracks with fingerboard + wall_climbing + runner_strength enforces 48h finger spacing
+    const multiTrackCfg = {
+      ...demo.config,
+      orderedTracks: [
+        { trackId: 'running' as const, sport: 'biegatak' as const, enabled: true, rank: 1, targetSessionsPerWeek: 2, maxHoursPerWeek: 1.5 },
+        { trackId: 'fingerboard' as const, sport: 'fieldwork' as const, enabled: true, rank: 2, targetSessionsPerWeek: 1, maxHoursPerWeek: 0.75, fieldworkPlanId: 'climb' as const, fieldworkClimbFocus: 'fingers' as const },
+        { trackId: 'wall_climbing' as const, sport: 'cruxlab' as const, enabled: true, rank: 3, targetSessionsPerWeek: 1, maxHoursPerWeek: 1.0 },
+        { trackId: 'runner_strength' as const, sport: 'fieldwork' as const, enabled: true, rank: 4, targetSessionsPerWeek: 1, maxHoursPerWeek: 0.75, fieldworkPlanId: 'run' as const },
+      ],
+    };
+    const pass1 = allocateSlotDirectives(multiTrackCfg, []);
+    const fb = pass1.directives.find((d) => d.trackId === 'fingerboard');
+    const wc = pass1.directives.find((d) => d.trackId === 'wall_climbing');
+    expect(fb).toBeDefined();
+    expect(wc).toBeDefined();
+    const diffDays = Math.abs(Date.parse(fb!.date) - Date.parse(wc!.date)) / (24 * 60 * 60 * 1000);
+    expect(diffDays).toBeGreaterThanOrEqual(2);
   });
 
-  it('passes directorMemoryBank to AI Director and extracts durable new memories', async () => {
+  it('extracts durable memory candidates without overwriting specialist sessions', async () => {
     const demo = createDemoSnapshotState('2026-12-07');
     const cfg = {
       ...demo.config,
-      aiProvider: 'deepseek' as const,
-      aiModel: 'deepseek-chat',
       directorPrompt: 'Remember that I prefer long runs on Sunday morning.',
     };
-
-    const capturedBodies: any[] = [];
-    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
-      if (String(url).includes('api.deepseek.com')) {
-        capturedBodies.push(JSON.parse(String(init?.body || '{}')));
-        return {
-          ok: true,
-          json: async () => ({
-            choices: [
-              {
-                finish_reason: 'stop',
-                message: {
-                  content: JSON.stringify({
-                    summary: 'Honored Memory Bank and athlete rule.',
-                    newMemories: [
-                      { category: 'goal', fact: 'Targeting sub-1:28 Autumn Half Marathon' },
-                    ],
-                    negotiation: [
-                      { round: 2, speaker: 'director', stance: 'approve', message: 'Checked memory bank.' },
-                    ],
-                    sessions: [
-                      {
-                        id: 'mem-run-1',
-                        sport: 'biegatak',
-                        date: '2026-12-13',
-                        slot: 'anytime',
-                        startTime: '09:00',
-                        durationMin: 80,
-                        title: 'Sunday Long Run',
-                        category: 'long_run',
-                        intensity: 'low',
-                        rpe: 5,
-                        rationale: 'Honors memory bank.',
-                      },
-                    ],
-                  }),
-                },
-              },
-            ],
-          }),
-        };
-      }
-      return { ok: false, status: 503, text: async () => 'fallback' };
-    });
 
     const proposal = await runDirectorRoundTable(
       cfg,
       [],
       [],
-      { deepseek: 'sk-test' },
-      mockFetch as unknown as typeof fetch,
+      {},
+      fetch,
       {
         directorMemories: [
           {
@@ -676,12 +564,6 @@ describe('domain adapters & director round-table', () => {
       },
     );
 
-    const directorCall = capturedBodies.find((b) =>
-      String(b.messages?.[1]?.content || '').includes('directorMemoryBank'),
-    );
-    expect(directorCall).toBeDefined();
-    expect(directorCall.messages[1].content).toContain('Avoid max-hangs when right A2 pulley is sore');
     expect(proposal.extractedMemories?.some((m) => m.fact.includes('long runs on Sunday morning'))).toBe(true);
-    expect(proposal.extractedMemories?.some((m) => m.fact.includes('sub-1:28 Autumn Half Marathon'))).toBe(true);
   });
 });

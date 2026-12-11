@@ -1,5 +1,28 @@
 export type SportId = 'biegatak' | 'fieldwork' | 'cruxlab';
 
+export type TrainingTrackId =
+  | 'running'
+  | 'fingerboard'
+  | 'wall_climbing'
+  | 'climbing_strength'
+  | 'runner_strength'
+  | 'calisthenics'
+  | 'handstands'
+  | 'mobility';
+
+export interface TrainingTrackConfig {
+  trackId: TrainingTrackId;
+  sport: SportId;
+  enabled: boolean;
+  rank: number;
+  targetSessionsPerWeek: number;
+  maxHoursPerWeek: number;
+  fieldworkPlanId?: 'run' | 'climb' | 'cali' | 'hands';
+  fieldworkClimbFocus?: 'full' | 'fingers';
+}
+
+export type AcceptanceStatus = 'pending' | 'accepted' | 'rejected' | 'active';
+
 export type PriorityTier =
   | 'primary_peak'
   | 'secondary_build'
@@ -61,6 +84,11 @@ export interface SztabSession {
   exercises?: string[];
   exerciseIds?: string[];
   fieldworkPlanId?: string;
+  fieldworkClimbFocus?: 'full' | 'fingers';
+  trackId?: TrainingTrackId;
+  proposalId?: string;
+  acceptanceStatus?: AcceptanceStatus;
+  decidedAt?: string;
   harnessUsed?: string;
   gcalEventId?: string;
   syncStatus: 'draft' | 'staged' | 'synced' | 'modified';
@@ -100,6 +128,7 @@ export type AiProviderMode = 'local' | 'deepseek' | 'gemini' | 'live_biegatak';
 export interface OrchestrationConfig {
   weekStartIso: string; // Monday YYYY-MM-DD
   sportDirectives: Record<SportId, SportDirective>;
+  orderedTracks?: TrainingTrackConfig[];
   fieldworkSubFocus: FieldworkSubFocus;
   doubleDayAllowed: boolean;
   availability: DayAvailability[];
@@ -265,7 +294,80 @@ export interface DirectorMemoryItem {
   externalKey?: string;
 }
 
+export interface PendingMemoryCandidate {
+  id: string;
+  source: DirectorMemorySource;
+  category: DirectorMemoryCategory;
+  fact: string;
+  createdAt: string;
+}
+
+export interface SlotDirective {
+  id: string;
+  trackId: TrainingTrackId;
+  sport: SportId;
+  rank: number;
+  date: string;
+  slot: TimeSlot;
+  startTime: string;
+  durationMin: number;
+  priorityTier: PriorityTier;
+  fieldworkPlanId?: 'run' | 'climb' | 'cali' | 'hands';
+  fieldworkClimbFocus?: 'full' | 'fingers';
+  capLowerEccentric?: boolean;
+  suppressFingerboard?: boolean;
+  rationale: string;
+}
+
+export interface SztabAcceptanceLedgerEntry {
+  sessionId: string;
+  proposalId: string;
+  sport: SportId;
+  date: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  decidedAt: string;
+}
+
+export type SztabAcceptanceLedger = Record<string, SztabAcceptanceLedgerEntry>;
+
+export interface SharedCalendarSession {
+  id: string;
+  proposalId?: string;
+  sport: SportId;
+  trackId?: TrainingTrackId;
+  date: string;
+  slot?: TimeSlot;
+  startTime?: string;
+  durationMin: number;
+  title: string;
+  focusLabel?: string;
+  intensity?: string;
+  specSummary?: string;
+  orchestratedBy?: 'sztab';
+  acceptanceStatus: AcceptanceStatus;
+  status?: AcceptanceStatus;
+  completed?: boolean;
+  deepLink: string;
+}
+
+export interface SharedCalendarSnapshot {
+  updatedAt: string;
+  weekStartIso: string;
+  proposalId?: string;
+  sessions: SharedCalendarSession[];
+}
+
+export interface SharedConfirmedMemory {
+  id: string;
+  source: string;
+  category: string;
+  fact: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface OrchestrationProposal {
+  proposalId?: string;
   proposedSessions: SztabSession[];
   negotiationTrace: NegotiationTurn[];
   diff: PlanDiffItem[];
@@ -307,9 +409,12 @@ export interface SztabPersistedState {
   config: OrchestrationConfig;
   sessions: SztabSession[];
   stagedProposal: OrchestrationProposal | null;
+  activeProposalId?: string;
+  acceptanceLedger?: SztabAcceptanceLedger;
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
   directorMemories?: DirectorMemoryItem[];
+  pendingMemoryCandidates?: PendingMemoryCandidate[];
   deletedMemoryIds?: Record<string, number>;
   lastApprovedAt?: string;
   updatedAt?: string;

@@ -9,8 +9,10 @@ import type {
   CalendarBusyBlock,
   FieldworkSubFocus,
   OrchestrationConfig,
+  SlotDirective,
   SztabSession,
   TimeSlot,
+  TrainingTrackId,
 } from '../types/sztab.ts';
 
 export interface FieldworkLibraryEntry {
@@ -296,7 +298,12 @@ export async function loadFieldworkStateAndMemory(
 
   const historyList = Array.isArray(coachHistory) ? coachHistory : [];
   const loggedSessions = Array.isArray(adaptive?.sessions) ? adaptive.sessions : [];
-  const memoryCount = historyList.length + loggedSessions.length;
+  const sharedMems = readLocalJson('paweldos.sharedMemories.v1');
+  const coachMemories = [
+    ...(Array.isArray(adaptive?.coachMemories) ? adaptive.coachMemories : []),
+    ...(Array.isArray(sharedMems) ? sharedMems : []),
+  ];
+  const memoryCount = coachMemories.length + historyList.length + loggedSessions.length;
 
   return {
     fieldworkState: {
@@ -305,6 +312,7 @@ export async function loadFieldworkStateAndMemory(
       ...(setup ? { setup } : {}),
       ...(gearMode ? { gearMode } : {}),
       ...(Array.isArray(equipmentIds) ? { equipmentIds } : {}),
+      coachMemories,
       coachHistory: historyList,
     },
     peerContext,
@@ -362,6 +370,7 @@ export async function proposeFieldworkSessions(
   busyBlocks: CalendarBusyBlock[] = [],
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
+  slotDirectives?: SlotDirective[],
 ): Promise<{
   sessions: SztabSession[];
   note: string;
@@ -370,12 +379,15 @@ export async function proposeFieldworkSessions(
 }> {
   const dir = config.sportDirectives.fieldwork;
   const effectiveSubFocus = resolveEffectiveFieldworkSubFocus(config);
+  const hasSlotDirectives = Array.isArray(slotDirectives);
 
   if (
-    !dir.included ||
-    dir.priorityTier === 'excluded' ||
-    dir.maxSessionsPerWeek <= 0 ||
-    dir.maxHoursPerWeek <= 0
+    (hasSlotDirectives && slotDirectives!.length === 0) ||
+    (!hasSlotDirectives &&
+      (!dir.included ||
+        dir.priorityTier === 'excluded' ||
+        dir.maxSessionsPerWeek <= 0 ||
+        dir.maxHoursPerWeek <= 0))
   ) {
     return {
       sessions: [],
@@ -426,11 +438,26 @@ export async function proposeFieldworkSessions(
         ),
       );
 
+      const slotAssignments = hasSlotDirectives
+        ? slotDirectives!.map((sd) => ({
+            date: sd.date,
+            slot: sd.slot,
+            minutes: sd.durationMin,
+            trackId: sd.trackId,
+            planId: sd.fieldworkPlanId ?? (sd.trackId === 'runner_strength' ? 'run' : sd.trackId === 'handstands' ? 'hands' : sd.trackId === 'fingerboard' || sd.trackId === 'climbing_strength' ? 'climb' : 'cali'),
+            climbFocus: sd.fieldworkClimbFocus ?? (sd.trackId === 'fingerboard' ? 'fingers' : sd.trackId === 'climbing_strength' ? 'full' : undefined),
+            intensity: sd.capLowerEccentric ? 'moderate' : 'moderate',
+            capLowerEccentric: Boolean(sd.capLowerEccentric),
+            suppressFingerboard: Boolean(sd.suppressFingerboard) || (sd.trackId !== 'fingerboard' && climbingExcluded),
+            rationale: sd.rationale,
+          }))
+        : undefined;
+
       const fwRes = await fwOrchestrator.proposeFieldworkMicrocycle(
         {
           weekStart: config.weekStartIso,
           horizonDays: 7,
-          weeklySessions: dir.maxSessionsPerWeek,
+          weeklySessions: hasSlotDirectives ? slotDirectives!.length : dir.maxSessionsPerWeek,
           sessionMinutes: avgMinutes,
           availableDays,
           keyRunDates,
@@ -441,11 +468,15 @@ export async function proposeFieldworkSessions(
             cruxlab: config.sportDirectives.cruxlab.priorityTier,
           },
           fieldworkSubFocus: effectiveSubFocus,
+          ...(slotAssignments ? { slotAssignments } : {}),
           athleteProposals: config.directorPrompt,
           fetchImpl,
           coachSettings: {
-            apiKey: config.aiProvider === 'deepseek' ? apiKeys?.deepseek || '' : '',
-            model: config.aiModel?.includes('deepseek') ? config.aiModel : 'deepseek-chat',
+            provider: config.aiProvider === 'gemini' ? 'gemini' : 'deepseek',
+            apiKey: config.aiProvider === 'deepseek' ? apiKeys?.deepseek || '' : apiKeys?.gemini || '',
+            deepseekApiKey: apiKeys?.deepseek || '',
+            geminiApiKey: apiKeys?.gemini || '',
+            model: config.aiModel || (config.aiProvider === 'gemini' ? 'gemini-2.5-flash' : 'deepseek-chat'),
           },
         },
         fieldworkState,
@@ -469,7 +500,10 @@ export async function proposeFieldworkSessions(
 
         for (let idx = 0; idx < fwRes.sessions.length; idx++) {
           const entry = fwRes.sessions[idx];
-          const preferredIdx = config.availability.findIndex((a) => a.date === entry.date);
+          const assigned = hasSlotDirectives
+            ? slotDirectives!.find((sd) => sd.date === entry.date) ?? slotDirectives![idx]
+            : undefined;
+          const preferredIdx = config.availability.findIndex((a) => a.date === (assigned?.date ?? entry.date));
           const rawExercises: string[] = (entry.blocks || []).flatMap((b: any) =>
             (b.exercises || []).map((ex: any) => {
               const label = ex.name || ex.id;
@@ -478,20 +512,30 @@ export async function proposeFieldworkSessions(
           );
           const validatedLib = filterToFieldworkLibrary(rawExercises, library);
 
-          const placement = findBestPlacement(config, allScheduled, busyBlocks, {
-            preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 4, 2, 5, 0],
-            preferredSlots: ['evening', 'lunch', 'anytime'],
-            desiredDurationMin: Math.max(25, Number(entry.minutes) || avgMinutes),
-            avoidSameSportOnDay: 'fieldwork',
-          });
+          const placement = assigned
+            ? {
+                date: assigned.date,
+                slot: assigned.slot,
+                startTime: assigned.startTime,
+                durationMin: assigned.durationMin,
+              }
+            : findBestPlacement(config, allScheduled, busyBlocks, {
+                preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 4, 2, 5, 0],
+                preferredSlots: ['evening', 'lunch', 'anytime'],
+                desiredDurationMin: Math.max(25, Number(entry.minutes) || avgMinutes),
+                avoidSameSportOnDay: 'fieldwork',
+              });
           if (!placement) continue;
 
+          const resolvedPlanId = String(entry.planId || assigned?.fieldworkPlanId || 'cali');
+          const resolvedClimbFocus = (entry.climbFocus || assigned?.fieldworkClimbFocus) as 'full' | 'fingers' | undefined;
+          const resolvedTrackId = (entry.trackId || assigned?.trackId) as TrainingTrackId | undefined;
           const category = mapPlanIdToCategory(
-            String(entry.planId || 'cali'),
-            Boolean(entry.capLowerEccentric),
+            resolvedPlanId,
+            Boolean(entry.capLowerEccentric || assigned?.capLowerEccentric),
           );
           const lowerLoad = Number(entry.loadEstimate?.lowerBodyLoad ?? (entry.capLowerEccentric ? 16 : 30));
-          const fingerLoad = Number(entry.loadEstimate?.fingerLoad ?? (climbingExcluded ? 0 : 8));
+          const fingerLoad = Number(entry.loadEstimate?.fingerLoad ?? (climbingExcluded || assigned?.suppressFingerboard ? 0 : 8));
           const intensity: SztabSession['intensity'] =
             entry.effortId === 'hard'
               ? 'high'
@@ -502,14 +546,16 @@ export async function proposeFieldworkSessions(
           const baseSession: SztabSession = {
             id: `sz-fw-${placement.date}-${category}-${idx}`,
             sport: 'fieldwork',
+            ...(resolvedTrackId ? { trackId: resolvedTrackId } : {}),
             date: placement.date,
             slot: placement.slot,
             startTime: placement.startTime,
-            durationMin: Number(entry.minutes) || avgMinutes,
-            title: String(entry.title || `Fieldwork · ${effectiveSubFocus}`),
-            subtitle: `Fieldwork Coach Harness · ${effectiveSubFocus.replace(/_/g, ' ')}`,
+            durationMin: placement.durationMin,
+            title: String(entry.title || `Fieldwork · ${resolvedTrackId ? resolvedTrackId.replace(/_/g, ' ') : effectiveSubFocus}`),
+            subtitle: `Fieldwork Coach Harness · ${resolvedClimbFocus ? `${resolvedPlanId}:${resolvedClimbFocus}` : effectiveSubFocus.replace(/_/g, ' ')}`,
             category,
-            fieldworkPlanId: String(entry.planId || 'cali'),
+            fieldworkPlanId: resolvedPlanId,
+            ...(resolvedClimbFocus ? { fieldworkClimbFocus: resolvedClimbFocus } : {}),
             harnessUsed: 'fieldwork-coach-harness',
             orchestratedBy: 'sztab',
             intensity,
@@ -517,25 +563,27 @@ export async function proposeFieldworkSessions(
             systemLoad: {
               aerobic_cardio: Math.max(8, Math.round(Number(entry.loadEstimate?.cardioLoad ?? 12))),
               muscular_eccentric: Math.max(10, Math.round(lowerLoad * 0.6)),
-              tendon_pulley: climbingExcluded ? 0 : Math.max(4, Math.round(fingerLoad * 0.3)),
+              tendon_pulley: resolvedTrackId === 'fingerboard' ? Math.max(24, Math.round(fingerLoad * 0.8)) : climbingExcluded ? 0 : Math.max(4, Math.round(fingerLoad * 0.3)),
               cns_metabolic: entry.capLowerEccentric ? 16 : 24,
-              totalTss: Math.max(24, Math.round((Number(entry.minutes) || 45) * 0.85)),
+              totalTss: Math.max(24, Math.round((Number(entry.minutes) || placement.durationMin) * 0.85)),
             },
-            rationale: String(entry.rationale || entry.focus || 'Fieldwork Coach Harness session.'),
-            priorityTier: dir.priorityTier,
+            rationale: String(entry.rationale || assigned?.rationale || entry.focus || 'Fieldwork Coach Harness session.'),
+            priorityTier: assigned?.priorityTier ?? dir.priorityTier,
             deepLink: '/strength/index.html',
             exercises: validatedLib.exercises,
             exerciseIds: validatedLib.exerciseIds,
             syncStatus: 'staged',
           };
 
-          const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
+          const scaled = hasSlotDirectives ? baseSession : scaleDurationAndLoad(baseSession, placement.durationMin);
           sessions.push(scaled);
           allScheduled.push(scaled);
         }
 
         if (sessions.length > 0) {
-          sessions = rebalanceSportTargetVolume(sessions, 'fieldwork', dir.maxHoursPerWeek);
+          if (!hasSlotDirectives) {
+            sessions = rebalanceSportTargetVolume(sessions, 'fieldwork', dir.maxHoursPerWeek);
+          }
           const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
           const suppressionNote = climbingExcluded
             ? ' (Beastmaker fingerboard suppressed because climbing is excluded)'
@@ -554,6 +602,96 @@ export async function proposeFieldworkSessions(
   }
 
   // 2. Fallback: 100% library-validated deterministic Fieldwork templates
+  if (hasSlotDirectives && slotDirectives!.length > 0) {
+    const sessions: SztabSession[] = slotDirectives!.map((sd, idx) => {
+      const planId =
+        sd.fieldworkPlanId ??
+        (sd.trackId === 'runner_strength'
+          ? 'run'
+          : sd.trackId === 'handstands'
+            ? 'hands'
+            : sd.trackId === 'fingerboard' || sd.trackId === 'climbing_strength'
+              ? 'climb'
+              : 'cali');
+      const climbFocus =
+        sd.fieldworkClimbFocus ??
+        (sd.trackId === 'fingerboard' ? 'fingers' : sd.trackId === 'climbing_strength' ? 'full' : undefined);
+      const rawEx =
+        sd.trackId === 'fingerboard'
+          ? ['Scapular pull-up (3x8)', '90° lock-off pull-up (3x10s)', 'Forearm release (2x45s)']
+          : sd.trackId === 'climbing_strength'
+            ? ['Push-up (4x10)', 'Seated band row (4x12)', 'Tuck hollow hold (3x30s)', 'Prone W pull (3x12)']
+            : sd.trackId === 'runner_strength'
+              ? sd.capLowerEccentric
+                ? ['Push-up (3x10)', 'Copenhagen adductor plank (3x25s)', 'Bent-knee calf raise (3x12)', 'Dead bug (3x10)']
+                : ['Bulgarian split squat (3x6)', 'Single-leg deadlift (3x8)', 'Bent-knee calf raise (3x12)', 'Copenhagen adductor plank (3x25s)']
+              : sd.trackId === 'handstands'
+                ? ['Pike push-up (4x6)', 'Wrist rocks (3x12)', 'Tuck hollow hold (3x30s)', 'Scapular push-up (3x12)']
+                : sd.trackId === 'mobility'
+                  ? ['Open book (2x10)', 'Ankle rocks (3x12)', 'Half-kneeling hip flexor stretch (2x45s)', 'Child’s pose (2x45s)']
+                  : ['Push-up (4x10)', 'Seated band row (4x12)', 'Hanging knee-to-bar raise (3x10)', 'Side plank (3x30s)'];
+      const validatedLib = filterToFieldworkLibrary(rawEx, library);
+      const category = mapPlanIdToCategory(planId, Boolean(sd.capLowerEccentric));
+      const title =
+        sd.trackId === 'fingerboard'
+          ? 'Fingerboard & Tendon Protocol'
+          : sd.trackId === 'climbing_strength'
+            ? 'Climbing Antagonist & Pull Strength'
+            : sd.trackId === 'runner_strength'
+              ? sd.capLowerEccentric
+                ? 'Runner Core & Tendon (Eccentric Capped)'
+                : 'Runner Power & Single-Leg Stability'
+              : sd.trackId === 'handstands'
+                ? 'Handstand Balance & Shoulder Line'
+                : sd.trackId === 'mobility'
+                  ? 'Joint Mobility & Prehab Flow'
+                  : 'Calisthenics & Core Conditioning';
+      const intensity: SztabSession['intensity'] =
+        sd.trackId === 'mobility' ? 'low' : sd.capLowerEccentric ? 'low' : 'moderate';
+      const tss = Math.max(20, Math.round(sd.durationMin * (intensity === 'low' ? 0.65 : 0.88)));
+
+      return {
+        id: `sz-fw-${sd.date}-${category}-${idx}`,
+        sport: 'fieldwork',
+        trackId: sd.trackId,
+        date: sd.date,
+        slot: sd.slot,
+        startTime: sd.startTime,
+        durationMin: sd.durationMin,
+        title,
+        subtitle: `Fieldwork · ${planId}${climbFocus ? `:${climbFocus}` : ''}`,
+        category,
+        fieldworkPlanId: planId,
+        ...(climbFocus ? { fieldworkClimbFocus: climbFocus } : {}),
+        harnessUsed: 'fieldwork-library-fallback',
+        orchestratedBy: 'sztab',
+        intensity,
+        rpe: intensity === 'low' ? 4 : 6,
+        systemLoad: {
+          aerobic_cardio: 12,
+          muscular_eccentric: sd.capLowerEccentric ? 12 : sd.trackId === 'runner_strength' ? 30 : 16,
+          tendon_pulley: sd.trackId === 'fingerboard' ? 28 : sd.suppressFingerboard || climbingExcluded ? 0 : 6,
+          cns_metabolic: intensity === 'low' ? 12 : 22,
+          totalTss: tss,
+        },
+        rationale: sd.rationale,
+        priorityTier: sd.priorityTier,
+        deepLink: '/strength/index.html',
+        exercises: validatedLib.exercises,
+        exerciseIds: validatedLib.exerciseIds,
+        syncStatus: 'staged',
+      };
+    });
+
+    const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
+    return {
+      sessions,
+      effectiveSubFocus,
+      harnessUsed: 'fieldwork-library-fallback',
+      note: `Fieldwork (${library.catalog.length}-exercise library, ${memoryCount} memory items) prescribed ${sessions.length} assigned slot(s) (${Math.round((usedMinutes / 60) * 10) / 10}h).`,
+    };
+  }
+
   const keyRunSet = new Set(keyRunDates);
   const candidates: StrengthTemplate[] = [];
 

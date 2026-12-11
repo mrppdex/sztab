@@ -27,6 +27,7 @@ import type {
   GCalSyncDiff,
   IntervalsPlannedEvent,
   OrchestrationProposal,
+  SztabAcceptanceLedger,
   SztabSession,
   TimeSlot,
 } from '../types/sztab';
@@ -53,7 +54,9 @@ interface UnifiedCalendarProps {
   gcalClientIdConfigured?: boolean;
   gcalLastSyncAt?: string;
   stagedProposal?: OrchestrationProposal | null;
+  acceptanceLedger?: SztabAcceptanceLedger;
   isNegotiating?: boolean;
+  onRebalanceAroundSkipped?: () => void;
   intervalsEvents?: IntervalsPlannedEvent[];
   intervalsEventsLoading?: boolean;
   onRefreshIntervalsEvents?: () => void;
@@ -175,7 +178,9 @@ export function UnifiedCalendar({
   gcalClientIdConfigured = false,
   gcalLastSyncAt,
   stagedProposal,
+  acceptanceLedger,
   isNegotiating = false,
+  onRebalanceAroundSkipped,
   intervalsEvents = [],
   intervalsEventsLoading = false,
   onRefreshIntervalsEvents,
@@ -440,6 +445,26 @@ export function UnifiedCalendar({
 
   return (
     <div className="space-y-4">
+      {/* Skipped / Rejected Sessions Banner */}
+      {!stagedProposal &&
+        sessions.some((s) => (acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus) === 'rejected') && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-[var(--text-primary)]">
+              <strong className="font-semibold">Some pushed sessions were skipped</strong> in a sibling app. Rebalance the week around the skipped workouts.
+            </div>
+            {onRebalanceAroundSkipped && (
+              <button
+                type="button"
+                onClick={onRebalanceAroundSkipped}
+                disabled={isNegotiating}
+                className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+              >
+                Rebalance Around Skipped
+              </button>
+            )}
+          </div>
+        )}
+
       {/* Staged Proposal Review Banner */}
       {stagedProposal && (
         <section
@@ -1244,17 +1269,43 @@ export function UnifiedCalendar({
                                 <span className="text-[var(--text-secondary)]">
                                   {formatMinutes(session.durationMin)} · {session.systemLoad.totalTss} TSS
                                 </span>
-                                <span
-                                  className={`rounded px-1 py-0.5 text-[9px] font-semibold uppercase ${
-                                    session.syncStatus === 'synced'
-                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                      : session.syncStatus === 'staged'
-                                        ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                                        : 'bg-[var(--bg-surface-muted)] text-[var(--text-muted)]'
-                                  }`}
-                                >
-                                  {session.syncStatus}
-                                </span>
+                                {(() => {
+                                  const acc = acceptanceLedger?.[session.id]?.status ?? session.acceptanceStatus;
+                                  if (acc === 'accepted') {
+                                    return (
+                                      <span className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                        Accepted
+                                      </span>
+                                    );
+                                  }
+                                  if (acc === 'rejected') {
+                                    return (
+                                      <span className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                        Skipped
+                                      </span>
+                                    );
+                                  }
+                                  if (acc === 'pending' && session.syncStatus === 'synced') {
+                                    return (
+                                      <span className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                        Pending in App
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <span
+                                      className={`rounded px-1 py-0.5 text-[9px] font-semibold uppercase ${
+                                        session.syncStatus === 'synced'
+                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                          : session.syncStatus === 'staged'
+                                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                            : 'bg-[var(--bg-surface-muted)] text-[var(--text-muted)]'
+                                      }`}
+                                    >
+                                      {session.syncStatus}
+                                    </span>
+                                  );
+                                })()}
                               </div>
 
                               {hasConflict && (

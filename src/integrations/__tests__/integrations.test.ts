@@ -3,10 +3,14 @@ import {
   BIEGATAK_COACH_STORE_KEY,
   CRUXLAB_STORE_KEY,
   FIELDWORK_ADAPTIVE_KEY,
+  SHARED_CALENDAR_KEY,
+  SHARED_MEMORIES_KEY,
+  SZTAB_ACCEPTANCE_LEDGER_KEY,
   buildBiegatakOrchestratedPlan,
   buildCruxlabWeekSessions,
   buildFieldworkOrchestratedSchedule,
   createDemoSnapshotState,
+  hydrateAcceptanceStatus,
   hydrateCloudSecrets,
   loadIntervalsPlannedEvents,
   mergeSztabStates,
@@ -397,12 +401,15 @@ describe('Cloud Sync API protocol', () => {
     try {
       writeCrossAppLocalMirrors(demo);
       const btSaved = JSON.parse(storeMap.get(BIEGATAK_COACH_STORE_KEY)!);
-      expect(btSaved.orchestratedPlan.id).toBe('sztab-run-2026-12-07');
+      expect(btSaved.orchestratedPlan).toBeUndefined();
+      expect(btSaved.pendingSztabPlan.id).toBe('sztab-run-2026-12-07');
+      expect(btSaved.pendingSztabPlan.proposalId).toContain('sztab-prop-');
       const fwSaved = JSON.parse(storeMap.get(FIELDWORK_ADAPTIVE_KEY)!);
-      expect(Object.keys(fwSaved.orchestratedSchedule).length).toBeGreaterThan(0);
+      expect(fwSaved.orchestratedSchedule).toBeUndefined();
+      expect(Object.keys(fwSaved.pendingSztabProposal.schedule).length).toBeGreaterThan(0);
       const cxSaved = JSON.parse(storeMap.get(CRUXLAB_STORE_KEY)!);
-      expect(cxSaved.activePlan.orchestratedMeta.orchestratedBy).toBe('sztab');
-      expect(cxSaved.activePlan.weeks[0].sessions.length).toBe(cxSessions.length);
+      expect(cxSaved.activePlan.weeks[0].sessions.length).toBe(0);
+      expect(cxSaved.pendingSztabProposal.sessions.length).toBe(cxSessions.length);
     } finally {
       delete (globalThis as any).window;
     }
@@ -737,4 +744,174 @@ describe('Cloud Sync API protocol', () => {
     expect(resynced.addedCount).toBe(0);
     expect(resynced.memories.length).toBe(synced.memories.length);
   });
+
+  it('hydrates acceptance ledger from sibling pending proposals and plan_acceptance notes', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const proposalId = 'sztab-prop-2026-12-07-1';
+    demo.activeProposalId = proposalId;
+
+    const runSession = demo.sessions.find((s) => s.sport === 'biegatak')!;
+    const fwSession = demo.sessions.find((s) => s.sport === 'fieldwork')!;
+    const cxSession = demo.sessions.find((s) => s.sport === 'cruxlab')!;
+
+    const storeMap = new Map<string, string>();
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+
+    try {
+      writeCrossAppLocalMirrors(demo);
+      const ledgerBefore = JSON.parse(storeMap.get(SZTAB_ACCEPTANCE_LEDGER_KEY)!);
+      expect(ledgerBefore[runSession.id].status).toBe('pending');
+      const sharedCal = JSON.parse(storeMap.get(SHARED_CALENDAR_KEY)!);
+      expect(sharedCal.sessions.length).toBe(demo.sessions.length);
+
+      const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+        if (url === '/api/sync/state/biegatak') {
+          return {
+            ok: true,
+            json: async () => ({
+              state: {
+                coachStore: {
+                  pendingSztabPlan: {
+                    proposalId,
+                    pushedAt: '2026-12-07T12:00:00.000Z',
+                    decisions: { [runSession.id]: 'accepted' },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        if (url === '/api/sync/state/fieldwork') {
+          return {
+            ok: true,
+            json: async () => ({
+              state: {
+                adaptive: {
+                  pendingSztabProposal: {
+                    proposalId,
+                    pushedAt: '2026-12-07T12:05:00.000Z',
+                    decisions: { [fwSession.date]: 'rejected' },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        if (String(url).includes('/api/coach/context')) {
+          return {
+            ok: true,
+            json: async () => ({
+              activePeerNotes: [
+                {
+                  from_app: 'cruxlab',
+                  created_at: '2026-12-07T12:10:00.000Z',
+                  context: {
+                    kind: 'plan_acceptance',
+                    proposalId,
+                    decisions: { [cxSession.id]: 'accepted' },
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+
+      const hydrated = await hydrateAcceptanceStatus(demo, mockFetch as unknown as typeof fetch);
+      expect(hydrated.changed).toBe(true);
+      expect(hydrated.acceptanceLedger[runSession.id].status).toBe('accepted');
+      expect(hydrated.acceptanceLedger[fwSession.id].status).toBe('rejected');
+      expect(hydrated.acceptanceLedger[cxSession.id].status).toBe('accepted');
+    } finally {
+      delete (globalThis as any).window;
+    }
+  });
+
+  it('stages opt-in memory candidates without auto-saving and harvests confirmed coachMemories only', async () => {
+    const storeMap = new Map<string, string>();
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, v);
+        },
+      },
+    };
+
+    try {
+      sztabActions.resetToDemo();
+      sztabActions.setDirectorPrompt('Remember that I prefer long runs on Sunday morning.');
+      await sztabActions.runRoundTable();
+
+      const afterRun = useSztabStoreSnapshotForTest();
+      expect(afterRun.pendingMemoryCandidates.length).toBeGreaterThan(0);
+      expect(
+        afterRun.directorMemories.some((m) => m.fact.includes('long runs on Sunday morning')),
+      ).toBe(false);
+
+      const candId = afterRun.pendingMemoryCandidates[0].id;
+      sztabActions.confirmPendingMemory(candId);
+      const afterConfirm = useSztabStoreSnapshotForTest();
+      expect(afterConfirm.pendingMemoryCandidates.some((c) => c.id === candId)).toBe(false);
+      expect(
+        afterConfirm.directorMemories.some((m) => m.fact.includes('long runs on Sunday morning')),
+      ).toBe(true);
+      expect(storeMap.has(SHARED_MEMORIES_KEY)).toBe(true);
+
+      // syncCrossCoachMemories harvests confirmed coachMemories and ignores raw chat history
+      const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+        if (url === '/api/sync/state/fieldwork') {
+          return {
+            ok: true,
+            json: async () => ({
+              state: {
+                coachHistory: [{ id: 'raw-1', role: 'assistant', content: 'Unconfirmed raw chat message should be ignored' }],
+                adaptive: {
+                  coachMemories: [{ id: 'fw-c1', category: 'injury', fact: 'Confirmed Fieldwork shoulder note' }],
+                },
+              },
+            }),
+          };
+        }
+        if (url === '/api/sync/state/cruxlab') {
+          return {
+            ok: true,
+            json: async () => ({
+              state: {
+                coachHistory: [{ id: 'raw-2', role: 'assistant', content: 'Unconfirmed CruxLab chat message should be ignored' }],
+                coachMemories: [{ id: 'cx-c1', category: 'equipment', fact: 'Confirmed CruxLab 20mm edge note' }],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+
+      const synced = await syncCrossCoachMemories([], {}, mockFetch as unknown as typeof fetch);
+      expect(synced.memories.some((m) => m.fact.includes('Confirmed Fieldwork shoulder note'))).toBe(true);
+      expect(synced.memories.some((m) => m.fact.includes('Confirmed CruxLab 20mm edge note'))).toBe(true);
+      expect(synced.memories.some((m) => m.fact.includes('Unconfirmed raw chat'))).toBe(false);
+    } finally {
+      delete (globalThis as any).window;
+    }
+  });
 });
+
+function useSztabStoreSnapshotForTest() {
+  // Access current store snapshot via subscribe/getSnapshot pattern is exposed on useSztabStore,
+  // or via sztabActions + loadLocalSztabState; here we read the persisted state + derived fields.
+  const raw = (globalThis as any).window?.localStorage?.getItem('sztab_state_v1');
+  const parsed = raw ? JSON.parse(raw) : {};
+  return {
+    directorMemories: (parsed.directorMemories ?? []) as Array<{ id: string; fact: string }>,
+    pendingMemoryCandidates: (parsed.pendingMemoryCandidates ?? []) as Array<{ id: string; fact: string }>,
+  };
+}

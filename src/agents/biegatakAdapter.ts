@@ -8,6 +8,7 @@ import type {
   CalendarBusyBlock,
   IntervalsWorkoutStep,
   OrchestrationConfig,
+  SlotDirective,
   SztabSession,
   TimeSlot,
 } from '../types/sztab.ts';
@@ -20,6 +21,20 @@ export interface BiegatakCoachMemoryItem {
 export interface BiegatakCoachProfile {
   athleteName?: string;
   vdot?: number;
+  calibrationNeeded?: boolean;
+  abilities?: {
+    recentRaceDistanceKm?: number;
+    recentRaceTimeSec?: number;
+    recentRaceDate?: string;
+    weeklyKmCap?: number;
+    maxLongRunKm?: number;
+    maxLongRunMin?: number;
+  };
+  goals?: Array<{
+    title?: string;
+    targetDate?: string;
+    priority?: 'A' | 'B' | 'C';
+  }>;
   physiology: {
     lthr: number;
     easyHrCapPctLthr: number;
@@ -36,14 +51,19 @@ export interface BiegatakLoadedContext {
   runtimeConfig: Record<string, any> | null;
 }
 
-const DEFAULT_BIEGATAK_PROFILE: BiegatakCoachProfile = {
+/**
+ * Conservative ~5:55-6:15/km easy baseline used ONLY when no real BiegaTak
+ * CoachProfile exists yet. Never overwrites a real profile with VDOT 49 / 4:15/km.
+ */
+const CONSERVATIVE_BASELINE_PROFILE: BiegatakCoachProfile = {
   athleteName: 'Athlete',
-  vdot: 49,
+  vdot: 36,
+  calibrationNeeded: true,
   physiology: {
-    lthr: 172,
-    easyHrCapPctLthr: 90,
-    easyHrCapBpm: 155,
-    thresholdPaceMps: 3.92, // ~4:15/km
+    lthr: 170,
+    easyHrCapPctLthr: 86,
+    easyHrCapBpm: 146,
+    thresholdPaceMps: 3.15, // ~5:17/km threshold -> ~6:14/km easy
   },
 };
 
@@ -58,7 +78,7 @@ function readLocalJson(key: string): any {
 }
 
 export function formatPaceFromMps(mps: number): string {
-  if (!Number.isFinite(mps) || mps <= 0) return '4:15/km';
+  if (!Number.isFinite(mps) || mps <= 0) return '6:00/km';
   const secPerKm = Math.max(180, Math.min(480, Math.round(1000 / mps)));
   const min = Math.floor(secPerKm / 60);
   const sec = secPerKm % 60;
@@ -110,31 +130,52 @@ export async function loadBiegatakMemoryAndProfile(
   }
 
   const rawProfile = coachStore?.profile;
+  const hasRealThreshold =
+    Number.isFinite(Number(rawProfile?.physiology?.thresholdPaceMps)) &&
+    Number(rawProfile?.physiology?.thresholdPaceMps) > 1.5;
+  const hasRealVdot =
+    Number.isFinite(Number(rawProfile?.vdot)) && Number(rawProfile?.vdot) > 15;
+  const calibrationNeeded = !hasRealThreshold && !hasRealVdot;
+
   const profile: BiegatakCoachProfile = {
-    athleteName: rawProfile?.athleteName || DEFAULT_BIEGATAK_PROFILE.athleteName,
-    vdot: Number(rawProfile?.vdot || DEFAULT_BIEGATAK_PROFILE.vdot),
+    athleteName: rawProfile?.athleteName || CONSERVATIVE_BASELINE_PROFILE.athleteName,
+    vdot: hasRealVdot ? Number(rawProfile.vdot) : CONSERVATIVE_BASELINE_PROFILE.vdot,
+    calibrationNeeded,
+    ...(rawProfile?.abilities && typeof rawProfile.abilities === 'object'
+      ? { abilities: rawProfile.abilities }
+      : {}),
+    ...(Array.isArray(coachStore?.goals) ? { goals: coachStore.goals } : {}),
     physiology: {
-      lthr: Number(rawProfile?.physiology?.lthr || DEFAULT_BIEGATAK_PROFILE.physiology.lthr),
+      lthr: Number(rawProfile?.physiology?.lthr || CONSERVATIVE_BASELINE_PROFILE.physiology.lthr),
       easyHrCapPctLthr: Number(
-        rawProfile?.physiology?.easyHrCapPctLthr || DEFAULT_BIEGATAK_PROFILE.physiology.easyHrCapPctLthr,
+        rawProfile?.physiology?.easyHrCapPctLthr || CONSERVATIVE_BASELINE_PROFILE.physiology.easyHrCapPctLthr,
       ),
       easyHrCapBpm: Number(
-        rawProfile?.physiology?.easyHrCapBpm || DEFAULT_BIEGATAK_PROFILE.physiology.easyHrCapBpm,
+        rawProfile?.physiology?.easyHrCapBpm || CONSERVATIVE_BASELINE_PROFILE.physiology.easyHrCapBpm,
       ),
-      thresholdPaceMps: Number(
-        rawProfile?.physiology?.thresholdPaceMps || DEFAULT_BIEGATAK_PROFILE.physiology.thresholdPaceMps,
-      ),
+      thresholdPaceMps: hasRealThreshold
+        ? Number(rawProfile.physiology.thresholdPaceMps)
+        : CONSERVATIVE_BASELINE_PROFILE.physiology.thresholdPaceMps,
     },
   };
 
-  const memories: BiegatakCoachMemoryItem[] = Array.isArray(coachStore?.memories)
-    ? coachStore.memories
-        .filter((m: any) => m && typeof m.fact === 'string' && m.fact.trim())
-        .map((m: any) => ({
-          category: String(m.category || 'finding'),
-          fact: m.fact.trim(),
-        }))
-    : [];
+  const sharedMemories = readLocalJson('paweldos.sharedMemories.v1');
+  const rawMems = [
+    ...(Array.isArray(coachStore?.memories) ? coachStore.memories : []),
+    ...(Array.isArray(sharedMemories) ? sharedMemories : []),
+  ];
+  const seenFacts = new Set<string>();
+  const memories: BiegatakCoachMemoryItem[] = [];
+  for (const m of rawMems) {
+    if (!m || typeof m.fact !== 'string' || !m.fact.trim()) continue;
+    const key = m.fact.trim().toLowerCase();
+    if (seenFacts.has(key)) continue;
+    seenFacts.add(key);
+    memories.push({
+      category: String(m.category || 'finding'),
+      fact: m.fact.trim(),
+    });
+  }
 
   const recentMessages: Array<{ role: string; content: string }> = [];
   if (coachStore?.messagesByThread && typeof coachStore.messagesByThread === 'object') {
@@ -162,16 +203,76 @@ export async function loadBiegatakMemoryAndProfile(
   };
 }
 
+function formatSecPerKm(secPerKm: number): string {
+  const clamped = Math.max(180, Math.min(540, Math.round(secPerKm)));
+  const min = Math.floor(clamped / 60);
+  const sec = clamped % 60;
+  return `${min}:${String(sec).padStart(2, '0')}/km`;
+}
+
+/**
+ * Enforces BiegaTak's Hard Pace Ceiling from the athlete's real `thresholdPaceMps`:
+ * - VO2 / reps (`intervals`, `vo2max`): >= thresholdSecKm * 0.88
+ * - Threshold / tempo: >= thresholdSecKm * 0.98
+ * - Easy / long / recovery / warmup / cooldown: >= thresholdSecKm * 1.18
+ */
+export function enforceRunningPaceCeiling(
+  steps: IntervalsWorkoutStep[],
+  category: string,
+  profile: BiegatakCoachProfile = CONSERVATIVE_BASELINE_PROFILE,
+): { steps: IntervalsWorkoutStep[]; warnings: string[] } {
+  const warnings: string[] = [];
+  const thrMps = Math.max(1.8, profile.physiology.thresholdPaceMps || 3.15);
+  const thrSecKm = 1000 / thrMps;
+  const cat = category.toLowerCase();
+
+  const nextSteps = steps.map((st) => {
+    if (!st.targetPace) return st;
+    const paceMin = parsePaceMinPerKm(st.targetPace);
+    if (paceMin === null) return st;
+    const paceSecKm = paceMin * 60;
+
+    const isEasyStep =
+      st.type === 'warmup' ||
+      st.type === 'cooldown' ||
+      st.type === 'rest' ||
+      cat === 'easy_run' ||
+      cat === 'long_run' ||
+      cat === 'recovery';
+
+    const minAllowedSecKm = isEasyStep
+      ? thrSecKm * 1.18
+      : cat === 'intervals' || cat === 'vo2max'
+        ? thrSecKm * 0.88
+        : cat === 'threshold' || cat === 'tempo'
+          ? thrSecKm * 0.98
+          : thrSecKm * 1.18;
+
+    if (paceSecKm < minAllowedSecKm - 1) {
+      const clampedPace = formatSecPerKm(minAllowedSecKm);
+      warnings.push(
+        `Pace ceiling clamped ${st.targetPace} -> ${clampedPace} (threshold ${formatSecPerKm(thrSecKm)}).`,
+      );
+      return { ...st, targetPace: clampedPace };
+    }
+    return st;
+  });
+
+  return { steps: nextSteps, warnings };
+}
+
 /**
  * Enforces BiegaTak's Intervals.icu & Garmin workout step guardrails:
  * - No raw bpm targets (converts to % LTHR)
  * - Only one target type per step (pace OR % LTHR, never both simultaneously)
  * - Easy / warmup / cooldown / long-run steps capped at <= easyHrCapPctLthr% LTHR
+ * - Hard Pace Ceiling from `profile.physiology.thresholdPaceMps`
  */
 export function validateBiegatakWorkoutSteps(
   steps: IntervalsWorkoutStep[],
   title: string,
-  profile: BiegatakCoachProfile = DEFAULT_BIEGATAK_PROFILE,
+  profile: BiegatakCoachProfile = CONSERVATIVE_BASELINE_PROFILE,
+  category = '',
 ): { steps: IntervalsWorkoutStep[]; warnings: string[] } {
   const warnings: string[] = [];
   const easyCap = Math.min(92, Math.max(75, profile.physiology.easyHrCapPctLthr || 90));
@@ -218,13 +319,26 @@ export function validateBiegatakWorkoutSteps(
     return next;
   });
 
-  return { steps: sanitized, warnings };
+  const inferredCat =
+    category ||
+    (isEasySession
+      ? 'easy_run'
+      : /interval|vo2|rep/i.test(title)
+        ? 'intervals'
+        : /tempo|threshold|cruise/i.test(title)
+          ? 'threshold'
+          : 'easy_run');
+  const ceiling = enforceRunningPaceCeiling(sanitized, inferredCat, profile);
+  return {
+    steps: ceiling.steps,
+    warnings: [...warnings, ...ceiling.warnings],
+  };
 }
 
 export function buildDefaultBiegatakSteps(
   category: string,
   durationMin: number,
-  profile: BiegatakCoachProfile = DEFAULT_BIEGATAK_PROFILE,
+  profile: BiegatakCoachProfile = CONSERVATIVE_BASELINE_PROFILE,
 ): IntervalsWorkoutStep[] {
   return buildSteps(category, durationMin, profile);
 }
@@ -244,7 +358,7 @@ export function computeRunSpecifics(
   category: string,
   durationMin: number,
   steps: IntervalsWorkoutStep[] = [],
-  thresholdPaceMps = DEFAULT_BIEGATAK_PROFILE.physiology.thresholdPaceMps,
+  thresholdPaceMps = CONSERVATIVE_BASELINE_PROFILE.physiology.thresholdPaceMps,
 ): { distanceKm: number; targetPace: string; targetHrZone: string } {
   const workStep = steps.find((s) => s.type === 'work') ?? steps[0];
   const anyPaceStep = steps.find((s) => Boolean(s.targetPace));
@@ -309,9 +423,9 @@ export function computeRunSpecifics(
 function buildSteps(
   category: string,
   durationMin: number,
-  profile: BiegatakCoachProfile = DEFAULT_BIEGATAK_PROFILE,
+  profile: BiegatakCoachProfile = CONSERVATIVE_BASELINE_PROFILE,
 ): IntervalsWorkoutStep[] {
-  const easyCap = profile.physiology.easyHrCapPctLthr || 90;
+  const easyCap = profile.physiology.easyHrCapPctLthr || 86;
   const thrPace = formatPaceFromMps(profile.physiology.thresholdPaceMps);
   const vo2Pace = formatPaceFromMps(profile.physiology.thresholdPaceMps * 1.1);
 
@@ -368,6 +482,7 @@ async function runBiegatakCoachAgent(
   busyBlocks: CalendarBusyBlock[],
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
+  slotDirectives?: SlotDirective[],
 ): Promise<{ sessions: SztabSession[]; note: string; harnessUsed: string } | null> {
   const dir = config.sportDirectives.biegatak;
   const provider = config.aiProvider;
@@ -376,10 +491,15 @@ async function runBiegatakCoachAgent(
 
   const thrPace = formatPaceFromMps(ctx.profile.physiology.thresholdPaceMps);
   const easyCap = ctx.profile.physiology.easyHrCapPctLthr;
+  const hasAssignedSlots = Array.isArray(slotDirectives) && slotDirectives.length > 0;
+  const targetCount = hasAssignedSlots ? slotDirectives!.length : dir.maxSessionsPerWeek;
+  const slotInstruction = hasAssignedSlots
+    ? `1. Prescribe EXACTLY ${slotDirectives!.length} running sessions matching SZTAB's assigned date/slot/durationMin in assignedSlots (do NOT move dates or change durations).`
+    : `1. Schedule EXACTLY ${dir.maxSessionsPerWeek} running sessions totaling ~${dir.maxHoursPerWeek} hours across open availability windows (Mon-Fri lunch <=60m or evening >=18:00; Sat/Sun & IE Bank Holidays anytime).`;
   const system = `You are the BiegaTak Scientific Running Coach Agent, running on your own physiological harness and athlete memories.
 Rules:
-1. Schedule EXACTLY ${dir.maxSessionsPerWeek} running sessions totaling ~${dir.maxHoursPerWeek} hours across open availability windows (Mon-Fri lunch <=60m or evening >=18:00; Sat/Sun & IE Bank Holidays anytime).
-2. Ground every workout in the athlete's BiegaTak profile (threshold pace ~${thrPace}, easy HR cap <=${easyCap}% LTHR) and BiegaTak coach memories.
+${slotInstruction}
+2. Ground every workout in the athlete's BiegaTak profile (threshold pace ~${thrPace}, easy HR cap <=${easyCap}% LTHR) and BiegaTak coach memories. NEVER prescribe paces faster than the athlete's verified current threshold (${thrPace}).
 3. For Intervals.icu compatibility, NEVER use raw "bpm" in targetHrZone (always "% LTHR") and NEVER put both targetPace and targetHrZone on the same step.
 4. Respect athleteProposals if provided.
 Return ONLY JSON:
@@ -396,7 +516,7 @@ Return ONLY JSON:
       "rpe": 6,
       "rationale": "1 concise sentence",
       "intervalsSteps": [
-        { "type": "warmup|work|rest|cooldown", "durationSec": 600, "targetPace": "optional e.g. 4:15/km", "targetHrZone": "optional e.g. 76-90% LTHR", "description": "step" }
+        { "type": "warmup|work|rest|cooldown", "durationSec": 600, "targetPace": "optional e.g. ${thrPace}", "targetHrZone": "optional e.g. 76-90% LTHR", "description": "step" }
       ]
     }
   ]
@@ -405,8 +525,19 @@ Return ONLY JSON:
   const user = JSON.stringify({
     weekStartIso: config.weekStartIso,
     priorityTier: dir.priorityTier,
-    targetSessions: dir.maxSessionsPerWeek,
+    targetSessions: targetCount,
     targetHours: dir.maxHoursPerWeek,
+    ...(hasAssignedSlots
+      ? {
+          assignedSlots: slotDirectives!.map((s) => ({
+            date: s.date,
+            slot: s.slot,
+            startTime: s.startTime,
+            durationMin: s.durationMin,
+            rationale: s.rationale,
+          })),
+        }
+      : {}),
     athleteProposals: config.directorPrompt?.trim() || undefined,
     biegatakProfile: ctx.profile,
     biegatakMemories: ctx.memories,
@@ -477,16 +608,33 @@ Return ONLY JSON:
 
     let sessions: SztabSession[] = [];
     const allScheduled: SztabSession[] = [];
-    for (let idx = 0; idx < Math.min(dir.maxSessionsPerWeek, parsed.sessions.length); idx++) {
-      const raw = parsed.sessions[idx];
-      const preferredIdx = config.availability.findIndex((a) => a.date === raw.date);
-      const desiredDur = Math.max(25, Math.min(150, Math.round(Number(raw.durationMin) || 50)));
-      const placement = findBestPlacement(config, allScheduled, busyBlocks, {
-        preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 3, 6, 4, 0],
-        preferredSlots: raw.slot ? [raw.slot as TimeSlot] : ['lunch', 'anytime', 'evening'],
-        desiredDurationMin: desiredDur,
-        avoidSameSportOnDay: 'biegatak',
-      });
+    const loopCount = hasAssignedSlots
+      ? slotDirectives!.length
+      : Math.min(dir.maxSessionsPerWeek, parsed.sessions.length);
+
+    for (let idx = 0; idx < loopCount; idx++) {
+      const assigned = hasAssignedSlots ? slotDirectives![idx] : undefined;
+      const raw =
+        (assigned
+          ? parsed.sessions.find((s: any) => s?.date === assigned.date) ?? parsed.sessions[idx]
+          : parsed.sessions[idx]) ?? {};
+      const preferredIdx = config.availability.findIndex((a) => a.date === (assigned?.date ?? raw.date));
+      const desiredDur = assigned
+        ? assigned.durationMin
+        : Math.max(25, Math.min(150, Math.round(Number(raw.durationMin) || 50)));
+      const placement = assigned
+        ? {
+            date: assigned.date,
+            slot: assigned.slot,
+            startTime: assigned.startTime,
+            durationMin: assigned.durationMin,
+          }
+        : findBestPlacement(config, allScheduled, busyBlocks, {
+            preferredDayOffsets: preferredIdx >= 0 ? [preferredIdx] : [1, 3, 6, 4, 0],
+            preferredSlots: raw.slot ? [raw.slot as TimeSlot] : ['lunch', 'anytime', 'evening'],
+            desiredDurationMin: desiredDur,
+            avoidSameSportOnDay: 'biegatak',
+          });
       if (!placement) continue;
 
       const cat = String(raw.category || 'easy_run');
@@ -497,19 +645,22 @@ Return ONLY JSON:
       const rawSteps: IntervalsWorkoutStep[] = Array.isArray(raw.intervalsSteps) && raw.intervalsSteps.length > 0
         ? raw.intervalsSteps
         : buildSteps(cat, placement.durationMin, ctx.profile);
-      const { steps } = validateBiegatakWorkoutSteps(rawSteps, String(raw.title || cat), ctx.profile);
+      const { steps } = validateBiegatakWorkoutSteps(rawSteps, String(raw.title || cat), ctx.profile, cat);
       const tss = Math.max(25, Math.round(placement.durationMin * (intensity === 'high' ? 1.45 : intensity === 'moderate' ? 1.1 : 0.85)));
       const specs = computeRunSpecifics(cat, placement.durationMin, steps, ctx.profile.physiology.thresholdPaceMps);
 
       const baseSession: SztabSession = {
         id: `sz-run-${placement.date}-${cat}-${idx}`,
         sport: 'biegatak',
+        trackId: 'running',
         date: placement.date,
         slot: placement.slot,
         startTime: placement.startTime,
         durationMin: placement.durationMin,
         title: String(raw.title || 'BiegaTak Run').trim(),
-        subtitle: `BiegaTak Coach Harness · ${ctx.memories.length} memories`,
+        subtitle: ctx.profile.calibrationNeeded
+          ? `BiegaTak Coach Harness · Calibration needed (conservative ~6:00/km easy baseline)`
+          : `BiegaTak Coach Harness · ${ctx.memories.length} memories`,
         category: cat,
         harnessUsed: 'biegatak-coach-harness',
         orchestratedBy: 'sztab',
@@ -522,8 +673,8 @@ Return ONLY JSON:
           cns_metabolic: Math.round(tss * 0.45),
           totalTss: tss,
         },
-        rationale: String(raw.rationale || 'BiegaTak Coach Agent session.').trim(),
-        priorityTier: dir.priorityTier,
+        rationale: String(raw.rationale || assigned?.rationale || 'BiegaTak Coach Agent session.').trim(),
+        priorityTier: assigned?.priorityTier ?? dir.priorityTier,
         deepLink: '/biegatak/dist/index.html',
         distanceKm: specs.distanceKm,
         targetPace: specs.targetPace,
@@ -531,7 +682,7 @@ Return ONLY JSON:
         intervalsSteps: steps,
         syncStatus: 'staged',
       };
-      const scaled = scaleDurationAndLoad(baseSession, placement.durationMin);
+      const scaled = hasAssignedSlots ? baseSession : scaleDurationAndLoad(baseSession, placement.durationMin);
       const scaledSpecs = computeRunSpecifics(cat, scaled.durationMin, steps, ctx.profile.physiology.thresholdPaceMps);
       scaled.distanceKm = scaledSpecs.distanceKm;
       sessions.push(scaled);
@@ -539,21 +690,23 @@ Return ONLY JSON:
     }
 
     if (sessions.length === 0) return null;
-    sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => {
-      const sp = computeRunSpecifics(
-        s.category,
-        s.durationMin,
-        s.intervalsSteps ?? [],
-        ctx.profile.physiology.thresholdPaceMps,
-      );
-      return {
-        ...s,
-        distanceKm: sp.distanceKm,
-        targetPace: sp.targetPace,
-        targetHrZone: sp.targetHrZone,
-        orchestratedBy: 'sztab',
-      };
-    });
+    if (!hasAssignedSlots) {
+      sessions = rebalanceSportTargetVolume(sessions, 'biegatak', dir.maxHoursPerWeek).map((s) => {
+        const sp = computeRunSpecifics(
+          s.category,
+          s.durationMin,
+          s.intervalsSteps ?? [],
+          ctx.profile.physiology.thresholdPaceMps,
+        );
+        return {
+          ...s,
+          distanceKm: sp.distanceKm,
+          targetPace: sp.targetPace,
+          targetHrZone: sp.targetHrZone,
+          orchestratedBy: 'sztab',
+        };
+      });
+    }
     const usedMin = sessions.reduce((sum, s) => sum + s.durationMin, 0);
     return {
       sessions,
@@ -588,13 +741,17 @@ export async function proposeBiegatakSessions(
   busyBlocks: CalendarBusyBlock[] = [],
   apiKeys?: { deepseek?: string; gemini?: string },
   fetchImpl: typeof fetch = fetch,
+  slotDirectives?: SlotDirective[],
 ): Promise<{ sessions: SztabSession[]; note: string; usedLiveApi: boolean; harnessUsed: string }> {
   const dir = config.sportDirectives.biegatak;
+  const hasSlotDirectives = Array.isArray(slotDirectives);
   if (
-    !dir.included ||
-    dir.priorityTier === 'excluded' ||
-    dir.maxSessionsPerWeek <= 0 ||
-    dir.maxHoursPerWeek <= 0
+    (hasSlotDirectives && slotDirectives!.length === 0) ||
+    (!hasSlotDirectives &&
+      (!dir.included ||
+        dir.priorityTier === 'excluded' ||
+        dir.maxSessionsPerWeek <= 0 ||
+        dir.maxHoursPerWeek <= 0))
   ) {
     return {
       sessions: [],
@@ -650,7 +807,14 @@ export async function proposeBiegatakSessions(
 
   // Path B: BiegaTak's own BYOK Running Coach Agent grounded in BiegaTak memories & profile
   if (config.aiProvider === 'deepseek' || config.aiProvider === 'gemini') {
-    const agentRes = await runBiegatakCoachAgent(config, loadedCtx, busyBlocks, apiKeys, fetchImpl);
+    const agentRes = await runBiegatakCoachAgent(
+      config,
+      loadedCtx,
+      busyBlocks,
+      apiKeys,
+      fetchImpl,
+      slotDirectives,
+    );
     if (agentRes && agentRes.sessions.length > 0) {
       return {
         ...agentRes,
@@ -660,6 +824,100 @@ export async function proposeBiegatakSessions(
   }
 
   // Path C: Deterministic BiegaTak science fallback using loaded profile & memories
+  if (hasSlotDirectives && slotDirectives!.length > 0) {
+    const sortedSlots = [...slotDirectives!].sort((a, b) => a.date.localeCompare(b.date));
+    const longestIdx = sortedSlots.reduce(
+      (best, cur, idx, arr) => (cur.durationMin > arr[best].durationMin ? idx : best),
+      0,
+    );
+    const sessions: SztabSession[] = sortedSlots.map((sd, idx) => {
+      const tier = sd.priorityTier;
+      const isLongest = idx === longestIdx && sortedSlots.length >= 2 && sd.durationMin >= 55;
+      const cat =
+        isLongest
+          ? 'long_run'
+          : tier === 'primary_peak' && idx === 0
+            ? 'threshold'
+            : tier === 'primary_peak' && idx === 1 && sortedSlots.length >= 3
+              ? 'intervals'
+              : tier === 'secondary_build' && idx === 0
+                ? 'threshold'
+                : 'easy_run';
+      const title =
+        cat === 'threshold'
+          ? 'Threshold Cruise Intervals'
+          : cat === 'intervals'
+            ? 'VO2max 5x3m Intervals'
+            : cat === 'long_run'
+              ? 'Steady Aerobic Long Run'
+              : 'Easy Aerobic Base Run';
+      const intensity: SztabSession['intensity'] =
+        cat === 'threshold' || cat === 'intervals' ? 'high' : cat === 'long_run' ? 'moderate' : 'low';
+      const rpe = cat === 'intervals' ? 8 : cat === 'threshold' ? 7 : cat === 'long_run' ? 6 : 4;
+      const tss = Math.max(
+        25,
+        Math.round(sd.durationMin * (intensity === 'high' ? 1.4 : intensity === 'moderate' ? 1.08 : 0.82)),
+      );
+
+      const { steps } = validateBiegatakWorkoutSteps(
+        buildSteps(cat, sd.durationMin, loadedCtx.profile),
+        title,
+        loadedCtx.profile,
+        cat,
+      );
+      const specs = computeRunSpecifics(
+        cat,
+        sd.durationMin,
+        steps,
+        loadedCtx.profile.physiology.thresholdPaceMps,
+      );
+
+      return {
+        id: `sz-run-${sd.date}-${cat}-${idx}`,
+        sport: 'biegatak',
+        trackId: 'running',
+        date: sd.date,
+        slot: sd.slot,
+        startTime: sd.startTime,
+        durationMin: sd.durationMin,
+        title,
+        subtitle: loadedCtx.profile.calibrationNeeded
+          ? `BiegaTak · Calibration needed (conservative ~6:00/km easy baseline)`
+          : `BiegaTak · VDOT ${loadedCtx.profile.vdot ?? 36} · ${loadedCtx.memories.length} memories`,
+        category: cat,
+        harnessUsed: 'biegatak-snapshot-science',
+        orchestratedBy: 'sztab',
+        intensity,
+        rpe,
+        systemLoad: {
+          aerobic_cardio: Math.round(tss * 0.86),
+          muscular_eccentric: Math.round(tss * (cat === 'long_run' || intensity === 'high' ? 0.38 : 0.32)),
+          tendon_pulley: 8,
+          cns_metabolic: Math.round(tss * (intensity === 'high' ? 0.48 : 0.24)),
+          totalTss: tss,
+        },
+        rationale: sd.rationale,
+        priorityTier: sd.priorityTier,
+        deepLink: '/biegatak/dist/index.html',
+        distanceKm: specs.distanceKm,
+        targetPace: specs.targetPace,
+        targetHrZone: specs.targetHrZone,
+        intervalsSteps: steps,
+        syncStatus: 'staged',
+      };
+    });
+
+    const usedMinutes = sessions.reduce((sum, s) => sum + s.durationMin, 0);
+    const calNote = loadedCtx.profile.calibrationNeeded
+      ? ' [Calibration needed: conservative ~6:00/km easy baseline]'
+      : '';
+    return {
+      sessions,
+      note: `BiegaTak (${loadedCtx.memories.length} memories, threshold ${formatPaceFromMps(loadedCtx.profile.physiology.thresholdPaceMps)}) prescribed ${sessions.length} assigned slot(s) (${Math.round((usedMinutes / 60) * 10) / 10}h).${calNote}`,
+      usedLiveApi: false,
+      harnessUsed: 'biegatak-snapshot-science',
+    };
+  }
   const baseTemplates: RunTemplate[] =
     dir.priorityTier === 'primary_peak'
       ? [

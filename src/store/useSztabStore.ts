@@ -1,5 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { runDirectorRoundTable } from '../agents/directorHarness.ts';
+import {
+  createDefaultOrderedTracks,
+  resolveOrderedTracks,
+  runDirectorRoundTable,
+} from '../agents/directorHarness.ts';
 import { resolveEffectiveFieldworkSubFocus } from '../agents/fieldworkAdapter.ts';
 import { analyzeCausalEdges, findBusyConflicts, validateSessionMove } from '../engine/interference.ts';
 import { computeLoadForecast, summarizeSystemTotals } from '../engine/loadForecast.ts';
@@ -8,6 +12,7 @@ import { generateComplianceAuditReport } from '../engine/reporting.ts';
 import { compareWhatIfScenario, DEFAULT_WHAT_IF_SCENARIOS } from '../engine/whatIf.ts';
 import {
   createDemoSnapshotState,
+  hydrateAcceptanceStatus,
   hydrateCloudSecrets,
   initCloudIdentity,
   loadIntervalsPlannedEvents,
@@ -21,7 +26,10 @@ import {
   signOutCloudSession,
   syncCrossCoachMemories,
   syncSztabToCloud,
+  writeAcceptanceLedger,
   writeCrossAppLocalMirrors,
+  writeSharedCalendarSnapshot,
+  writeSharedMemoriesMirror,
 } from '../integrations/cloudSync.ts';
 import {
   ensureSztabCalendar,
@@ -45,14 +53,18 @@ import type {
   LifeHappenedEvent,
   OrchestrationConfig,
   OrchestrationProposal,
+  PendingMemoryCandidate,
   PriorityTier,
   SportDirective,
   SportId,
   SystemLoadBreakdown,
+  SztabAcceptanceLedger,
   SztabPersistedState,
   SztabSession,
   TargetEvent,
   TimeSlot,
+  TrainingTrackConfig,
+  TrainingTrackId,
   WhatIfComparison,
   WhatIfScenario,
 } from '../types/sztab.ts';
@@ -62,9 +74,12 @@ export interface SztabStoreSnapshot {
   sessions: SztabSession[];
   activeSessions: SztabSession[];
   stagedProposal: OrchestrationProposal | null;
+  activeProposalId?: string;
+  acceptanceLedger: SztabAcceptanceLedger;
   busyBlocks: CalendarBusyBlock[];
   historicalLoad: DailyLoadPoint[];
   directorMemories: DirectorMemoryItem[];
+  pendingMemoryCandidates: PendingMemoryCandidate[];
   memoriesSyncing: boolean;
   localApiKeys: SztabPersistedState['localApiKeys'];
   cloudSecretsLoaded: string[];
@@ -123,9 +138,12 @@ function buildDerived(
     sessions: persisted.sessions,
     activeSessions,
     stagedProposal: persisted.stagedProposal,
+    activeProposalId: persisted.activeProposalId,
+    acceptanceLedger: persisted.acceptanceLedger ?? {},
     busyBlocks: persisted.busyBlocks,
     historicalLoad: persisted.historicalLoad,
     directorMemories: persisted.directorMemories ?? [],
+    pendingMemoryCandidates: persisted.pendingMemoryCandidates ?? [],
     localApiKeys: persisted.localApiKeys ?? {},
     ...extras,
     gcalLastSyncAt: persisted.gcalLastSyncAt,
@@ -295,6 +313,86 @@ export const sztabActions = {
     emit({ ...persistedState, config: nextConfig });
   },
 
+  setOrderedTracks(tracks: TrainingTrackConfig[]) {
+    const normalized = tracks.map((t, idx) => ({ ...t, rank: idx + 1 }));
+    const nextDirectives: Record<SportId, SportDirective> = {
+      ...persistedState.config.sportDirectives,
+    };
+    (['biegatak', 'fieldwork', 'cruxlab'] as SportId[]).forEach((sport) => {
+      const enabledTracks = normalized.filter((t) => t.sport === sport && t.enabled);
+      const bestRank = enabledTracks.reduce((min, t) => Math.min(min, t.rank), 99);
+      const totalSessions = enabledTracks.reduce((sum, t) => sum + t.targetSessionsPerWeek, 0);
+      const totalHours = Math.round(enabledTracks.reduce((sum, t) => sum + t.maxHoursPerWeek, 0) * 10) / 10;
+      const tier: PriorityTier =
+        enabledTracks.length === 0
+          ? 'excluded'
+          : bestRank === 1
+            ? 'primary_peak'
+            : bestRank === 2
+              ? 'secondary_build'
+              : 'maintenance';
+      nextDirectives[sport] = {
+        ...nextDirectives[sport],
+        included: enabledTracks.length > 0,
+        priorityTier: tier,
+        maxSessionsPerWeek: Math.max(0, totalSessions),
+        maxHoursPerWeek: Math.max(0, totalHours),
+      };
+    });
+
+    const primaryFw = normalized.find((t) => t.sport === 'fieldwork' && t.enabled);
+    const nextSubFocus: FieldworkSubFocus = primaryFw
+      ? primaryFw.trackId === 'climbing_strength' || primaryFw.trackId === 'fingerboard'
+        ? 'climbing_antagonist'
+        : primaryFw.trackId === 'mobility'
+          ? 'mobility_prehab'
+          : primaryFw.trackId === 'calisthenics' || primaryFw.trackId === 'handstands'
+            ? 'hybrid_power'
+            : 'running_support'
+      : persistedState.config.fieldworkSubFocus;
+
+    emit({
+      ...persistedState,
+      config: {
+        ...persistedState.config,
+        orderedTracks: normalized,
+        sportDirectives: nextDirectives,
+        fieldworkSubFocus: nextSubFocus,
+      },
+    });
+  },
+
+  moveTrackOrder(trackId: TrainingTrackId, direction: 'up' | 'down') {
+    const current = resolveOrderedTracks(persistedState.config);
+    const idx = current.findIndex((t) => t.trackId === trackId);
+    if (idx === -1) return;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= current.length) return;
+    const next = [...current];
+    const [item] = next.splice(idx, 1);
+    next.splice(swapIdx, 0, item);
+    sztabActions.setOrderedTracks(next);
+  },
+
+  toggleTrackEnabled(trackId: TrainingTrackId) {
+    const current =
+      persistedState.config.orderedTracks && persistedState.config.orderedTracks.length > 0
+        ? [...persistedState.config.orderedTracks]
+        : createDefaultOrderedTracks(persistedState.config);
+    const next = current.map((t) =>
+      t.trackId === trackId ? { ...t, enabled: !t.enabled } : t,
+    );
+    sztabActions.setOrderedTracks(next);
+  },
+
+  updateTrackConfig(trackId: TrainingTrackId, patch: Partial<TrainingTrackConfig>) {
+    const current = resolveOrderedTracks(persistedState.config);
+    const next = current.map((t) =>
+      t.trackId === trackId ? { ...t, ...patch } : t,
+    );
+    sztabActions.setOrderedTracks(next);
+  },
+
   setFieldworkSubFocus(fieldworkSubFocus: FieldworkSubFocus) {
     emit({
       ...persistedState,
@@ -386,10 +484,61 @@ export const sztabActions = {
       [item],
       persistedState.deletedMemoryIds ?? {},
     );
+    writeSharedMemoriesMirror(nextMemories);
     emit(
       { ...persistedState, directorMemories: nextMemories },
       { lastMessage: 'Saved fact to AI Director Memory Bank.' },
     );
+  },
+
+  confirmPendingMemory(candidateId: string, editedFact?: string) {
+    const candidates = persistedState.pendingMemoryCandidates ?? [];
+    const target = candidates.find((c) => c.id === candidateId);
+    if (!target) return;
+    const fact = (editedFact ?? target.fact).trim();
+    if (!fact) {
+      sztabActions.dismissPendingMemory(candidateId);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const item: DirectorMemoryItem = {
+      id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      source: target.source,
+      category: target.category,
+      fact,
+      pinned: true,
+      createdAt: target.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    const nextMemories = mergeDirectorMemoryBanks(
+      persistedState.directorMemories,
+      [item],
+      persistedState.deletedMemoryIds ?? {},
+    );
+    const nextCandidates = candidates.filter((c) => c.id !== candidateId);
+    writeSharedMemoriesMirror(nextMemories);
+    emit(
+      {
+        ...persistedState,
+        directorMemories: nextMemories,
+        pendingMemoryCandidates: nextCandidates,
+      },
+      { lastMessage: `Saved "${fact}" to Memory Bank.` },
+    );
+  },
+
+  dismissPendingMemory(candidateId: string) {
+    const candidates = persistedState.pendingMemoryCandidates ?? [];
+    const target = candidates.find((c) => c.id === candidateId);
+    const nextCandidates = candidates.filter((c) => c.id !== candidateId);
+    const nextDeleted = target
+      ? { ...(persistedState.deletedMemoryIds ?? {}), [target.id]: Date.now() }
+      : persistedState.deletedMemoryIds;
+    emit({
+      ...persistedState,
+      pendingMemoryCandidates: nextCandidates,
+      deletedMemoryIds: nextDeleted,
+    });
   },
 
   updateDirectorMemory(
@@ -408,6 +557,7 @@ export const sztabActions = {
           }
         : m,
     );
+    writeSharedMemoriesMirror(nextMemories);
     emit({ ...persistedState, directorMemories: nextMemories });
   },
 
@@ -420,6 +570,7 @@ export const sztabActions = {
       ...(target?.externalKey ? { [target.externalKey]: nowMs } : {}),
     };
     const nextMemories = (persistedState.directorMemories ?? []).filter((m) => m.id !== id);
+    writeSharedMemoriesMirror(nextMemories);
     emit(
       {
         ...persistedState,
@@ -577,14 +728,26 @@ export const sztabActions = {
           directorMemories: persistedState.directorMemories ?? [],
         },
       );
-      const nextMemories =
-        proposal.extractedMemories && proposal.extractedMemories.length > 0
-          ? mergeDirectorMemoryBanks(
-              persistedState.directorMemories,
-              proposal.extractedMemories,
-              persistedState.deletedMemoryIds ?? {},
-            )
-          : persistedState.directorMemories;
+      // Stage extracted memories as opt-in candidates (NEVER auto-save silently)
+      const existingFacts = new Set(
+        [
+          ...(persistedState.directorMemories ?? []),
+          ...(persistedState.pendingMemoryCandidates ?? []),
+        ].map((m) => m.fact.trim().toLowerCase()),
+      );
+      const newCandidates: PendingMemoryCandidate[] = (proposal.extractedMemories ?? [])
+        .filter((m) => m.fact && !existingFacts.has(m.fact.trim().toLowerCase()))
+        .map((m) => ({
+          id: m.id,
+          source: m.source,
+          category: m.category,
+          fact: m.fact,
+          createdAt: m.createdAt,
+        }));
+      const nextCandidates = [
+        ...(persistedState.pendingMemoryCandidates ?? []),
+        ...newCandidates,
+      ];
       const statusPrefix = proposal.aiUsed
         ? `[AI: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
         : proposal.aiFallbackReason
@@ -594,7 +757,7 @@ export const sztabActions = {
         {
           ...persistedState,
           stagedProposal: proposal,
-          ...(nextMemories ? { directorMemories: nextMemories } : {}),
+          pendingMemoryCandidates: nextCandidates,
         },
         { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
       );
@@ -642,14 +805,25 @@ export const sztabActions = {
           directorMemories: persistedState.directorMemories ?? [],
         },
       );
-      const nextMemories =
-        proposal.extractedMemories && proposal.extractedMemories.length > 0
-          ? mergeDirectorMemoryBanks(
-              persistedState.directorMemories,
-              proposal.extractedMemories,
-              persistedState.deletedMemoryIds ?? {},
-            )
-          : persistedState.directorMemories;
+      const existingFacts = new Set(
+        [
+          ...(persistedState.directorMemories ?? []),
+          ...(persistedState.pendingMemoryCandidates ?? []),
+        ].map((m) => m.fact.trim().toLowerCase()),
+      );
+      const newCandidates: PendingMemoryCandidate[] = (proposal.extractedMemories ?? [])
+        .filter((m) => m.fact && !existingFacts.has(m.fact.trim().toLowerCase()))
+        .map((m) => ({
+          id: m.id,
+          source: m.source,
+          category: m.category,
+          fact: m.fact,
+          createdAt: m.createdAt,
+        }));
+      const nextCandidates = [
+        ...(persistedState.pendingMemoryCandidates ?? []),
+        ...newCandidates,
+      ];
       const statusPrefix = proposal.aiUsed
         ? `[AI Revised: ${proposal.aiModelUsed ?? proposal.modeUsed}${proposal.aiLatencyMs ? ` · ${(proposal.aiLatencyMs / 1000).toFixed(1)}s` : ''}] `
         : proposal.aiFallbackReason
@@ -659,7 +833,7 @@ export const sztabActions = {
         {
           ...persistedState,
           stagedProposal: proposal,
-          ...(nextMemories ? { directorMemories: nextMemories } : {}),
+          pendingMemoryCandidates: nextCandidates,
         },
         { isOrchestrating: false, lastMessage: `${statusPrefix}${proposal.summary}` },
       );
@@ -675,28 +849,77 @@ export const sztabActions = {
     const proposal = persistedState.stagedProposal;
     if (!proposal) return;
     const approvedAt = new Date().toISOString();
+    const proposalId =
+      proposal.proposalId || `sztab-prop-${persistedState.config.weekStartIso}-${Date.now()}`;
     const committedSessions: SztabSession[] = proposal.proposedSessions.map((s) => ({
       ...s,
+      proposalId,
+      acceptanceStatus: 'pending',
+      decidedAt: approvedAt,
       syncStatus: 'synced',
     }));
+
+    const nextLedger: SztabAcceptanceLedger = {
+      ...(persistedState.acceptanceLedger ?? {}),
+    };
+    for (const s of committedSessions) {
+      nextLedger[s.id] = {
+        sessionId: s.id,
+        proposalId,
+        sport: s.sport,
+        date: s.date,
+        status: 'pending',
+        decidedAt: approvedAt,
+      };
+    }
+    writeAcceptanceLedger(nextLedger);
 
     const nextPersisted: SztabPersistedState = {
       ...persistedState,
       sessions: committedSessions,
       stagedProposal: null,
+      activeProposalId: proposalId,
+      acceptanceLedger: nextLedger,
       lastApprovedAt: approvedAt,
     };
     writeCrossAppLocalMirrors(nextPersisted);
+    writeSharedCalendarSnapshot(nextPersisted, nextLedger);
     emit(
       nextPersisted,
       {
-        lastMessage: `Approved ${committedSessions.length} sessions and pushed to BiegaTak, Fieldwork & CruxLab.`,
+        lastMessage: `Pushed ${committedSessions.length} pending sessions (${proposalId}) to BiegaTak, Fieldwork & CruxLab for acceptance.`,
       },
       { skipCloudSync: true },
     );
 
     const cloudStatus = await syncSztabToCloud(nextPersisted, {}, { pushToApps: true });
     emit(undefined, { cloudStatus });
+  },
+
+  async refreshAcceptanceStatus(): Promise<void> {
+    const res = await hydrateAcceptanceStatus(persistedState);
+    if (res.changed || Object.keys(res.acceptanceLedger).length > Object.keys(persistedState.acceptanceLedger ?? {}).length) {
+      emit(
+        {
+          ...persistedState,
+          acceptanceLedger: res.acceptanceLedger,
+          sessions: res.sessions,
+        },
+        undefined,
+        { skipCloudSync: true, preserveUpdatedAt: true },
+      );
+    }
+  },
+
+  async rebalanceAroundSkipped(): Promise<OrchestrationProposal | null> {
+    const skipped = persistedState.sessions.filter((s) => s.acceptanceStatus === 'rejected');
+    if (skipped.length === 0) return null;
+    const skippedSummary = skipped
+      .map((s) => `${s.sport} (${s.title}) on ${s.date}`)
+      .join(', ');
+    return sztabActions.reviseStagedProposal(
+      `Rebalance schedule around skipped/rejected sessions: ${skippedSummary}.`,
+    );
   },
 
   discardStagedProposal() {
@@ -810,6 +1033,7 @@ export const sztabActions = {
           await sztabActions.pullCloudNow();
           await sztabActions.refreshCloudSecrets();
           void sztabActions.syncCoachMemories();
+          void sztabActions.refreshAcceptanceStatus();
         } finally {
           cloudSyncInFlight = null;
         }
@@ -832,6 +1056,7 @@ export const sztabActions = {
     } else {
       void sztabActions.refreshIntervalsEvents();
       void sztabActions.syncCoachMemories();
+      void sztabActions.refreshAcceptanceStatus();
     }
   },
 

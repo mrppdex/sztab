@@ -24,6 +24,7 @@ import {
   Target,
   Trash2,
 } from 'lucide-react';
+import { createDefaultOrderedTracks } from '../agents/directorHarness';
 import { isWeekendIso } from '../engine/irishHolidays';
 import type {
   AiProviderMode,
@@ -35,6 +36,8 @@ import type {
   SportId,
   SztabPersistedState,
   TargetEvent,
+  TrainingTrackConfig,
+  TrainingTrackId,
 } from '../types/sztab';
 import {
   FIELDWORK_SUBFOCUS_META,
@@ -56,6 +59,9 @@ interface CommandDeckProps {
   pinnedMemoryCount?: number;
   onOpenMemoryBank?: () => void;
   onUpdateSportDirective: (sport: SportId, patch: Partial<SportDirective>) => void;
+  onMoveTrackOrder?: (trackId: TrainingTrackId, direction: 'up' | 'down') => void;
+  onToggleTrackEnabled?: (trackId: TrainingTrackId) => void;
+  onUpdateTrackConfig?: (trackId: TrainingTrackId, patch: Partial<TrainingTrackConfig>) => void;
   onSetFieldworkSubFocus: (focus: FieldworkSubFocus) => void;
   onSetDoubleDayAllowed: (allowed: boolean) => void;
   onUpdateAvailability: (date: string, patch: Partial<DayAvailability>) => void;
@@ -111,6 +117,9 @@ export function CommandDeck({
   pinnedMemoryCount = 0,
   onOpenMemoryBank,
   onUpdateSportDirective,
+  onMoveTrackOrder,
+  onToggleTrackEnabled,
+  onUpdateTrackConfig,
   onSetFieldworkSubFocus,
   onSetDoubleDayAllowed,
   onUpdateAvailability,
@@ -401,6 +410,104 @@ export function CommandDeck({
                   </div>
                 </div>
               </article>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Training Priorities & Goal Queue */}
+      <section className="sztab-card p-5" aria-labelledby="goal-queue-heading">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
+          <div>
+            <h3
+              id="goal-queue-heading"
+              className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
+            >
+              Training Priorities &amp; Goal Queue
+            </h3>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              SZTAB Pass 1 allocates calendar slots in rank order, enforcing the 48h finger/pulley budget and 36–48h eccentric-leg budget.
+            </p>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          {(config.orderedTracks && config.orderedTracks.length > 0
+            ? [...config.orderedTracks].sort((a, b) => a.rank - b.rank)
+            : createDefaultOrderedTracks(config)
+          ).map((track, idx, arr) => {
+            const meta = SPORT_META[track.sport];
+            const label = track.trackId.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+            return (
+              <div
+                key={track.trackId}
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                  track.enabled
+                    ? 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] opacity-60'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-[200px]">
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-num text-xs font-bold text-[var(--text-primary)]">
+                    #{track.rank}
+                  </span>
+                  <input
+                    type="checkbox"
+                    aria-label={`Toggle ${label}`}
+                    checked={track.enabled}
+                    onChange={() => onToggleTrackEnabled?.(track.trackId)}
+                    className="h-4 w-4 accent-current cursor-pointer"
+                  />
+                  <div>
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">{label}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {meta.name}
+                      {track.fieldworkPlanId ? ` · plan:${track.fieldworkPlanId}` : ''}
+                      {track.fieldworkClimbFocus ? `:${track.fieldworkClimbFocus}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                    <span>Sessions/wk</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={7}
+                      disabled={!track.enabled}
+                      value={track.targetSessionsPerWeek}
+                      onChange={(e) =>
+                        onUpdateTrackConfig?.(track.trackId, {
+                          targetSessionsPerWeek: Math.max(0, Math.min(7, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-14 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono-num text-xs text-[var(--text-primary)] disabled:opacity-50"
+                    />
+                  </label>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => onMoveTrackOrder?.(track.trackId, 'up')}
+                      aria-label={`Move ${label} up`}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === arr.length - 1}
+                      onClick={() => onMoveTrackOrder?.(track.trackId, 'down')}
+                      aria-label={`Move ${label} down`}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              </div>
             );
           })}
         </div>
@@ -951,15 +1058,32 @@ export function CommandDeck({
                         </span>
                       )}
                     </div>
-                    <input
-                      id={`key-${field.key}`}
-                      type={field.type}
-                      autoComplete="off"
-                      placeholder={field.placeholder}
-                      value={localApiKeys?.[field.key] ?? ''}
-                      onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}
-                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
-                    />
+                    <div className="flex items-center gap-1">
+                      <input
+                        id={`key-${field.key}`}
+                        type={field.type}
+                        autoComplete="off"
+                        placeholder={field.placeholder}
+                        value={localApiKeys?.[field.key] ?? ''}
+                        onChange={(e) => onUpdateApiKeys({ [field.key]: e.target.value })}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
+                      />
+                      {Boolean(localApiKeys?.[field.key]) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateApiKeys({ [field.key]: '' });
+                            if (cloudSignedIn && onSaveCloudSecrets) {
+                              void onSaveCloudSecrets();
+                            }
+                          }}
+                          title={`Clear ${field.label}`}
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-rose-600 cursor-pointer shrink-0"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

@@ -15,10 +15,12 @@ import type {
   DirectorMemoryCategory,
   DirectorMemoryItem,
   DirectorMemorySource,
+  PendingMemoryCandidate,
 } from '../types/sztab';
 
 interface MemoryBankProps {
   memories: DirectorMemoryItem[];
+  pendingCandidates?: PendingMemoryCandidate[];
   syncing: boolean;
   onAddMemory: (input: {
     fact: string;
@@ -31,6 +33,8 @@ interface MemoryBankProps {
     patch: Partial<Pick<DirectorMemoryItem, 'fact' | 'category' | 'pinned'>>,
   ) => void;
   onDeleteMemory: (id: string) => void;
+  onConfirmCandidate?: (id: string, editedFact?: string) => void;
+  onDismissCandidate?: (id: string) => void;
   onSyncCoachMemories: () => void | Promise<unknown>;
 }
 
@@ -81,15 +85,20 @@ const ALL_SOURCES: DirectorMemorySource[] = [
 
 export function MemoryBank({
   memories,
+  pendingCandidates = [],
   syncing,
   onAddMemory,
   onUpdateMemory,
   onDeleteMemory,
+  onConfirmCandidate,
+  onDismissCandidate,
   onSyncCoachMemories,
 }: MemoryBankProps) {
   const [newFact, setNewFact] = useState('');
   const [newCategory, setNewCategory] = useState<DirectorMemoryCategory>('preference');
   const [newPinned, setNewPinned] = useState(true);
+  const [editingCandId, setEditingCandId] = useState<string | null>(null);
+  const [editingCandFact, setEditingCandFact] = useState('');
 
   const [sourceFilter, setSourceFilter] = useState<'all' | DirectorMemorySource>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | DirectorMemoryCategory>('all');
@@ -182,6 +191,86 @@ export function MemoryBank({
           <span>{syncing ? 'Syncing Coaches…' : 'Sync All Coaches'}</span>
         </button>
       </section>
+
+      {/* Save to Memory? Opt-In Candidates */}
+      {pendingCandidates.length > 0 && (
+        <section className="sztab-card p-4 border-sky-500/40 bg-sky-500/8 space-y-2.5" aria-label="Pending memory candidates">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
+            Save to Memory? ({pendingCandidates.length} pending confirmation)
+          </h3>
+          <div className="space-y-2">
+            {pendingCandidates.map((cand) => (
+              <div
+                key={cand.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs"
+              >
+                {editingCandId === cand.id ? (
+                  <div className="flex flex-1 items-center gap-2 min-w-[220px]">
+                    <input
+                      type="text"
+                      value={editingCandFact}
+                      onChange={(e) => setEditingCandFact(e.target.value)}
+                      className="flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onConfirmCandidate?.(cand.id, editingCandFact);
+                        setEditingCandId(null);
+                      }}
+                      className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCandId(null)}
+                      className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex-1 min-w-[200px]">
+                      <span className="mr-1.5 rounded bg-[var(--bg-surface-muted)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">
+                        {CATEGORY_LABELS[cand.category] ?? cand.category}
+                      </span>
+                      <span className="text-[var(--text-primary)]">{cand.fact}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onConfirmCandidate?.(cand.id)}
+                        className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Memorize
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCandId(cand.id);
+                          setEditingCandFact(cand.fact);
+                        }}
+                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDismissCandidate?.(cand.id)}
+                        className="rounded-md border border-rose-500/35 px-2.5 py-1 font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Add Personal / Athlete Memory */}
       <section className="sztab-card p-4 space-y-3" aria-label="Add new memory">

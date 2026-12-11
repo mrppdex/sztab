@@ -20,7 +20,9 @@ import type {
   LifeHappenedEvent,
   NegotiationTurn,
   OrchestrationProposal,
+  PendingMemoryCandidate,
   PlanDiffItem,
+  SztabAcceptanceLedger,
   SztabSession,
 } from '../types/sztab';
 import { formatDayLabel, SPORT_META } from './sportMeta';
@@ -29,6 +31,8 @@ interface AgentRoundTableProps {
   sessions: SztabSession[];
   weekDates: string[];
   stagedProposal: OrchestrationProposal | null;
+  acceptanceLedger?: SztabAcceptanceLedger;
+  pendingMemoryCandidates?: PendingMemoryCandidate[];
   isNegotiating: boolean;
   lastApprovedAt?: string;
   directorPrompt?: string;
@@ -39,6 +43,9 @@ interface AgentRoundTableProps {
   onReviseProposal?: (feedback: string) => void | Promise<void>;
   onReviewInCalendar?: () => void;
   onLifeHappened: (event: LifeHappenedEvent) => void;
+  onConfirmPendingMemory?: (id: string, editedFact?: string) => void;
+  onDismissPendingMemory?: (id: string) => void;
+  onRebalanceAroundSkipped?: () => void;
 }
 
 const STANCE_STYLE: Record<NegotiationTurn['stance'], string> = {
@@ -139,6 +146,8 @@ export function AgentRoundTable({
   sessions,
   weekDates,
   stagedProposal,
+  acceptanceLedger,
+  pendingMemoryCandidates = [],
   isNegotiating,
   lastApprovedAt,
   directorPrompt,
@@ -149,12 +158,17 @@ export function AgentRoundTable({
   onReviseProposal,
   onReviewInCalendar,
   onLifeHappened,
+  onConfirmPendingMemory,
+  onDismissPendingMemory,
+  onRebalanceAroundSkipped,
 }: AgentRoundTableProps) {
   const [lifeType, setLifeType] = useState<LifeHappenedEvent['type']>('high_fatigue');
   const [lifeSeverity, setLifeSeverity] = useState<LifeHappenedEvent['severity']>('moderate');
   const [lifeDate, setLifeDate] = useState<string>(weekDates[2] ?? weekDates[0] ?? '');
   const [lifeSessionId, setLifeSessionId] = useState<string>('');
   const [revisionText, setRevisionText] = useState('');
+  const [editingCandidateId, setEditingCandidateId] = useState<string | null>(null);
+  const [editingCandidateFact, setEditingCandidateFact] = useState('');
 
   const handleTriggerLife = () => {
     onLifeHappened({
@@ -230,6 +244,119 @@ export function AgentRoundTable({
           )}
         </div>
       </section>
+
+      {/* Save to Memory? Opt-in Candidates */}
+      {pendingMemoryCandidates.length > 0 && (
+        <section className="sztab-card p-4 border-sky-500/40 bg-sky-500/8 space-y-2.5">
+          <div className="text-xs font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
+            Save to Memory? ({pendingMemoryCandidates.length} candidate{pendingMemoryCandidates.length > 1 ? 's' : ''})
+          </div>
+          <div className="space-y-2">
+            {pendingMemoryCandidates.map((cand) => (
+              <div
+                key={cand.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs"
+              >
+                {editingCandidateId === cand.id ? (
+                  <div className="flex flex-1 items-center gap-2 min-w-[220px]">
+                    <input
+                      type="text"
+                      value={editingCandidateFact}
+                      onChange={(e) => setEditingCandidateFact(e.target.value)}
+                      className="flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onConfirmPendingMemory?.(cand.id, editingCandidateFact);
+                        setEditingCandidateId(null);
+                      }}
+                      className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCandidateId(null)}
+                      className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex-1 min-w-[200px]">
+                      <span className="mr-1.5 rounded bg-[var(--bg-surface-muted)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">
+                        {cand.category}
+                      </span>
+                      <span className="text-[var(--text-primary)]">{cand.fact}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onConfirmPendingMemory?.(cand.id)}
+                        className="rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Memorize
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCandidateId(cand.id);
+                          setEditingCandidateFact(cand.fact);
+                        }}
+                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDismissPendingMemory?.(cand.id)}
+                        className="rounded-md border border-rose-500/35 px-2.5 py-1 font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Acceptance Status Summary + Rebalance Around Skipped */}
+      {!stagedProposal &&
+        sessions.some((s) => {
+          const st = acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus;
+          return st === 'pending' || st === 'accepted' || st === 'rejected';
+        }) && (
+          <section className="sztab-card p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-[var(--text-primary)]">Sibling App Acceptance:</span>
+              <span className="rounded px-2 py-0.5 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-mono-num">
+                {sessions.filter((s) => (acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus) === 'pending').length} Pending in App
+              </span>
+              <span className="rounded px-2 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono-num">
+                {sessions.filter((s) => (acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus) === 'accepted').length} Accepted
+              </span>
+              <span className="rounded px-2 py-0.5 bg-rose-500/15 text-rose-700 dark:text-rose-300 font-mono-num">
+                {sessions.filter((s) => (acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus) === 'rejected').length} Skipped
+              </span>
+            </div>
+            {sessions.some((s) => (acceptanceLedger?.[s.id]?.status ?? s.acceptanceStatus) === 'rejected') &&
+              onRebalanceAroundSkipped && (
+                <button
+                  type="button"
+                  onClick={onRebalanceAroundSkipped}
+                  disabled={isNegotiating}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                >
+                  Rebalance Around Skipped
+                </button>
+              )}
+          </section>
+        )}
 
       {/* Text Feedback on Devised Plan (when staged) or Pre-Run Brief */}
       {stagedProposal && onReviseProposal ? (
