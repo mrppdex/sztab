@@ -1,3 +1,6 @@
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BIEGATAK_COACH_STORE_KEY,
@@ -950,6 +953,421 @@ describe('Cloud Sync API protocol', () => {
       expect(await storeBrowserPasswordCredential({ id: 'pawel@example.com', password: 'secret123' })).toBe(false);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('parses non-UTC offset and all-day Google Calendar event boundaries cleanly', async () => {
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: [
+          {
+            id: 'ev-offset-cross',
+            summary: 'Late Flight UTC+2',
+            // 2026-12-08T23:30:00-05:00 == 2026-12-09T04:30:00Z -> in UTC+00:00 crosses date!
+            start: { dateTime: '2026-12-08T23:30:00-05:00', timeZone: 'UTC' },
+            end: { dateTime: '2026-12-09T01:00:00-05:00', timeZone: 'UTC' },
+          },
+          {
+            id: 'ev-allday-multi',
+            summary: 'Conference Offsite',
+            start: { date: '2026-12-10' },
+            end: { date: '2026-12-12' }, // exclusive end -> Dec 10 & Dec 11
+          },
+          {
+            id: 'ev-transparent',
+            summary: 'Free reminder',
+            transparency: 'transparent',
+            start: { date: '2026-12-12' },
+            end: { date: '2026-12-13' },
+          },
+        ],
+      }),
+    });
+
+    const blocks = await readPrimaryBusySlots('tok', '2026-12-07', mockFetch as unknown as typeof fetch);
+    const offsetBlock = blocks.find((b) => b.id === 'ev-offset-cross');
+    expect(offsetBlock).toEqual({
+      id: 'ev-offset-cross',
+      date: '2026-12-09',
+      startTime: '04:30',
+      endTime: '06:00',
+      summary: 'Late Flight UTC+2',
+      source: 'gcal_primary',
+    });
+
+    const allDayBlocks = blocks.filter((b) => b.summary === 'Conference Offsite');
+    expect(allDayBlocks.map((b) => b.date)).toEqual(['2026-12-10', '2026-12-11']);
+    expect(allDayBlocks[0].startTime).toBe('00:00');
+    expect(allDayBlocks[0].endTime).toBe('23:59');
+    expect(blocks.some((b) => b.id === 'ev-transparent')).toBe(false);
+  });
+
+  it('hydrates acceptance from context_json when context is absent and skips default fetch when signed out', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const proposalId = 'sztab-prop-ctx-json-1';
+    demo.activeProposalId = proposalId;
+    const cxSession = demo.sessions.find((s) => s.sport === 'cruxlab')!;
+    const fwSession = demo.sessions.find((s) => s.sport === 'fieldwork')!;
+
+    // 1. Signed-out guard: default global fetch MUST NOT be invoked when signed out
+    const defaultSpyFetch = vi.fn().mockRejectedValue(new Error('Should not fetch while signed out'));
+    vi.stubGlobal('fetch', defaultSpyFetch);
+    try {
+      const signedOutRes = await hydrateAcceptanceStatus(demo, undefined, {
+        getUserFn: async () => null,
+      });
+      expect(defaultSpyFetch).not.toHaveBeenCalled();
+      expect(signedOutRes.changed).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 2. context_json string & object support when context is absent
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (String(url).includes('/api/coach/context')) {
+        return {
+          ok: true,
+          json: async () => ({
+            activePeerNotes: [
+              {
+                from_app: 'cruxlab',
+                created_at: '2026-12-08T09:00:00.000Z',
+                context_json: JSON.stringify({
+                  kind: 'plan_acceptance',
+                  proposalId,
+                  decisions: { [cxSession.id]: 'accepted' },
+                }),
+              },
+              {
+                from_app: 'fieldwork',
+                created_at: '2026-12-08T09:05:00.000Z',
+                context_json: {
+                  kind: 'plan_acceptance',
+                  proposalId,
+                  decisions: { [fwSession.id]: 'rejected' },
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const hydrated = await hydrateAcceptanceStatus(demo, mockFetch as unknown as typeof fetch);
+    expect(hydrated.changed).toBe(true);
+    expect(hydrated.acceptanceLedger[cxSession.id].status).toBe('accepted');
+    expect(hydrated.acceptanceLedger[fwSession.id].status).toBe('rejected');
+  });
+
+  it('retries sibling PUT once with baseRevision on HTTP 409 conflict in patchRemoteAppState', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const fwPuts: any[] = [];
+    let fwPutAttempt = 0;
+
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/sync/state/sztab' && init?.method === 'PUT') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, revision: 2 }) };
+      }
+      if (url === '/api/sync/state/fieldwork' && (!init?.method || init.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            revision: 4,
+            state: { adaptive: { version: 2, existingFlag: 'keep' } },
+          }),
+        };
+      }
+      if (url === '/api/sync/state/fieldwork' && init?.method === 'PUT') {
+        fwPutAttempt += 1;
+        fwPuts.push(JSON.parse(String(init.body || '{}')));
+        if (fwPutAttempt === 1) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              conflict: true,
+              serverRevision: 7,
+              serverState: {
+                adaptive: { version: 2, serverOnlyNote: 'preserved-on-retry' },
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, revision: 8 }) };
+      }
+      if (url.startsWith('/api/sync/state/') && (!init?.method || init.method === 'GET')) {
+        return { ok: true, status: 200, json: async () => ({ revision: 1, state: {} }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 2 }) };
+    });
+
+    await syncSztabToCloud(demo, {
+      fetchImpl: mockFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+
+    expect(fwPuts).toHaveLength(2);
+    expect(fwPuts[0].baseRevision).toBe(4);
+    expect(fwPuts[1].baseRevision).toBe(7);
+    expect(fwPuts[1].state.adaptive.serverOnlyNote).toBe('preserved-on-retry');
+    expect(fwPuts[1].state.adaptive.pendingSztabProposal).toBeDefined();
+  });
+
+  it('merges director-owned memories from sharedMemories and cloud while honoring deletedMemoryIds and purge invariants', async () => {
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      SHARED_MEMORIES_KEY,
+      JSON.stringify([
+        {
+          id: 'dir-local-shared-1',
+          source: 'director',
+          category: 'preference',
+          fact: 'Keep Monday evenings light',
+          createdAt: '2026-12-08T08:00:00.000Z',
+          updatedAt: '2026-12-08T08:00:00.000Z',
+        },
+        {
+          id: 'mem-cx-phantom',
+          source: 'director',
+          category: 'injury',
+          fact: 'Should be purged by isDirectorOwnedMemory',
+          createdAt: '2026-12-08T08:00:00.000Z',
+          updatedAt: '2026-12-08T08:00:00.000Z',
+        },
+        {
+          id: 'dir-deleted-1',
+          source: 'athlete',
+          category: 'schedule',
+          fact: 'Deleted rule',
+          createdAt: '2026-12-08T07:00:00.000Z',
+          updatedAt: '2026-12-08T07:00:00.000Z',
+        },
+      ]),
+    );
+
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storeMap.set(k, v),
+      },
+    });
+
+    try {
+      const mockFetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          state: {
+            directorMemories: [
+              {
+                id: 'dir-cloud-1',
+                source: 'athlete',
+                category: 'equipment',
+                fact: 'Home hangboard 20mm available',
+                pinned: true,
+                createdAt: '2026-12-08T09:00:00.000Z',
+                updatedAt: '2026-12-08T09:00:00.000Z',
+              },
+              {
+                id: 'bt-leak-1',
+                externalKey: 'bt-physiology',
+                source: 'athlete',
+                category: 'injury',
+                fact: 'External BiegaTak key must be purged',
+                createdAt: '2026-12-08T09:00:00.000Z',
+                updatedAt: '2026-12-08T09:00:00.000Z',
+              },
+            ],
+          },
+        }),
+      });
+
+      const res = await syncCrossCoachMemories(
+        [],
+        { 'dir-deleted-1': Date.parse('2026-12-08T10:00:00.000Z') },
+        mockFetch as unknown as typeof fetch,
+      );
+
+      expect(res.addedCount).toBe(2);
+      expect(res.memories.map((m) => m.id).sort()).toEqual(['dir-cloud-1', 'dir-local-shared-1']);
+      expect(res.memories.every((m) => isDirectorOwnedMemory(m))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('preserves multi-session-per-day Fieldwork entries in schedule, fwDecisions, and hydrateAcceptanceStatus', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const proposalId = 'sztab-prop-fw-multi-1';
+    demo.activeProposalId = proposalId;
+    const baseFw = demo.sessions.find((s) => s.sport === 'fieldwork')!;
+    const fwMorning = {
+      ...baseFw,
+      id: 'sz-fw-multi-am',
+      trackId: 'fingerboard' as const,
+      date: '2026-12-08',
+      slot: 'lunch' as const,
+      startTime: '12:30',
+      title: 'Fingerboard Max Hangs',
+      fieldworkPlanId: 'climb' as const,
+    };
+    const fwEvening = {
+      ...baseFw,
+      id: 'sz-fw-multi-pm',
+      trackId: 'runner_strength' as const,
+      date: '2026-12-08',
+      slot: 'evening' as const,
+      startTime: '18:30',
+      title: 'Runner Eccentric Calf Block',
+      fieldworkPlanId: 'run' as const,
+    };
+    demo.sessions = [...demo.sessions.filter((s) => s.sport !== 'fieldwork'), fwMorning, fwEvening];
+    demo.acceptanceLedger = {
+      [fwMorning.id]: {
+        sessionId: fwMorning.id,
+        proposalId,
+        sport: 'fieldwork',
+        date: '2026-12-08',
+        status: 'accepted',
+        decidedAt: '2026-12-08T10:00:00.000Z',
+      },
+      [fwEvening.id]: {
+        sessionId: fwEvening.id,
+        proposalId,
+        sport: 'fieldwork',
+        date: '2026-12-08',
+        status: 'rejected',
+        decidedAt: '2026-12-08T10:05:00.000Z',
+      },
+    };
+
+    const schedule: any = buildFieldworkOrchestratedSchedule(demo);
+    expect(schedule.sessions).toHaveLength(2);
+    expect(schedule.scheduleSessions).toHaveLength(2);
+    expect(schedule.sessions.map((s: any) => s.id)).toEqual([fwMorning.id, fwEvening.id]);
+
+    let capturedFwPut: any = null;
+    const mockPushFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/sync/state/fieldwork' && init?.method === 'PUT') {
+        capturedFwPut = JSON.parse(String(init.body || '{}'));
+      }
+      if (url.startsWith('/api/sync/state/') && (!init?.method || init.method === 'GET')) {
+        return { ok: true, status: 200, json: async () => ({ revision: 1, state: {} }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, revision: 2 }) };
+    });
+
+    await syncSztabToCloud(demo, {
+      fetchImpl: mockPushFetch as unknown as typeof fetch,
+      getUserFn: async () => ({ id: 'u-1', email: 'athlete@example.com' }),
+    });
+
+    const pushedProp = capturedFwPut?.state?.adaptive?.pendingSztabProposal;
+    expect(pushedProp.sessions).toHaveLength(2);
+    expect(pushedProp.decisions[fwMorning.id]).toBe('accepted');
+    expect(pushedProp.decisions[fwEvening.id]).toBe('rejected');
+    expect(pushedProp.decisions['2026-12-08|fingerboard']).toBe('accepted');
+    expect(pushedProp.decisions['2026-12-08|runner_strength']).toBe('rejected');
+
+    // Hydrate from composite date|trackId decisions without overwriting distinct sessions
+    const freshDemo = { ...demo, acceptanceLedger: {} };
+    const hydrateFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url === '/api/sync/state/fieldwork') {
+        return {
+          ok: true,
+          json: async () => ({
+            state: {
+              adaptive: {
+                pendingSztabProposal: {
+                  proposalId,
+                  pushedAt: '2026-12-08T11:00:00.000Z',
+                  decisions: {
+                    '2026-12-08|fingerboard': 'accepted',
+                    '2026-12-08|runner_strength': 'rejected',
+                  },
+                },
+              },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const hydrated = await hydrateAcceptanceStatus(freshDemo, hydrateFetch as unknown as typeof fetch);
+    expect(hydrated.acceptanceLedger[fwMorning.id].status).toBe('accepted');
+    expect(hydrated.acceptanceLedger[fwEvening.id].status).toBe('rejected');
+  });
+
+  it('does not overwrite ID-matched same-day decisions when plan_acceptance note also includes a date key', async () => {
+    const demo = createDemoSnapshotState('2026-12-14');
+    const proposalId = 'prop-1';
+    demo.activeProposalId = proposalId;
+    const baseFw = demo.sessions.find((s) => s.sport === 'fieldwork')!;
+    const fwStrength = {
+      ...baseFw,
+      id: 'fw-strength-1',
+      trackId: 'calisthenics' as const,
+      date: '2026-12-14',
+      slot: 'lunch' as const,
+      startTime: '12:30',
+      title: 'Fieldwork Strength',
+    };
+    const fwHands = {
+      ...baseFw,
+      id: 'fw-hands-1',
+      trackId: 'handstands' as const,
+      date: '2026-12-14',
+      slot: 'evening' as const,
+      startTime: '18:30',
+      title: 'Fieldwork Handstands',
+    };
+    const state = {
+      ...demo,
+      sessions: [...demo.sessions.filter((s) => s.sport !== 'fieldwork'), fwStrength, fwHands],
+      acceptanceLedger: {},
+    };
+
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (String(url).includes('/api/coach/context')) {
+        return {
+          ok: true,
+          json: async () => ({
+            activePeerNotes: [
+              {
+                from_app: 'fieldwork',
+                created_at: '2026-12-14T12:00:00.000Z',
+                context_json: JSON.stringify({
+                  kind: 'plan_acceptance',
+                  proposalId,
+                  decisions: {
+                    'fw-strength-1': 'rejected',
+                    'fw-hands-1': 'accepted',
+                    '2026-12-14': 'accepted',
+                  },
+                }),
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const hydrated = await hydrateAcceptanceStatus(state, mockFetch as unknown as typeof fetch);
+    expect(hydrated.changed).toBe(true);
+    expect(hydrated.acceptanceLedger['fw-strength-1'].status).toBe('rejected');
+    expect(hydrated.acceptanceLedger['fw-hands-1'].status).toBe('accepted');
+  });
+
+  it('emits zero raw .ts or .mjs source files in sztab/dist/assets when built', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const distAssetsDir = resolve(testDir, '../../../dist/assets');
+    if (existsSync(distAssetsDir)) {
+      const leaked = readdirSync(distAssetsDir).filter((f) => f.endsWith('.ts') || f.endsWith('.mjs'));
+      expect(leaked).toEqual([]);
     }
   });
 });

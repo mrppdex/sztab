@@ -174,6 +174,7 @@ let snapshot: SztabStoreSnapshot = buildDerived(persistedState, extrasState);
 
 let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudSyncInFlight: Promise<void> | null = null;
+let signInHydrationInFlight = false;
 let unloadHooksRegistered = false;
 
 function applyMergedCloudState(merged: SztabPersistedState) {
@@ -637,6 +638,8 @@ export const sztabActions = {
       const { memories, addedCount } = await syncCrossCoachMemories(
         persistedState.directorMemories ?? [],
         persistedState.deletedMemoryIds ?? {},
+        fetch,
+        { signedIn: extrasState.cloudStatus.signedIn },
       );
       const changed =
         memories.length !== (persistedState.directorMemories ?? []).length || addedCount > 0;
@@ -647,7 +650,7 @@ export const sztabActions = {
             memoriesSyncing: false,
             lastMessage:
               addedCount > 0
-                ? `Synced ${addedCount} new memory item(s) from BiegaTak, Fieldwork & CruxLab coaches.`
+                ? `Synced ${addedCount} new director memory item(s).`
                 : 'Synced AI Director Memory Bank.',
           },
         );
@@ -962,8 +965,9 @@ export const sztabActions = {
     emit(undefined, { cloudStatus });
   },
 
-  async refreshAcceptanceStatus(): Promise<void> {
-    const res = await hydrateAcceptanceStatus(persistedState);
+  async refreshAcceptanceStatus(options?: { localOnly?: boolean }): Promise<void> {
+    const signedIn = options?.localOnly ? false : extrasState.cloudStatus.signedIn;
+    const res = await hydrateAcceptanceStatus(persistedState, fetch, { signedIn });
     if (res.changed || Object.keys(res.acceptanceLedger).length > Object.keys(persistedState.acceptanceLedger ?? {}).length) {
       emit(
         {
@@ -1124,7 +1128,7 @@ export const sztabActions = {
           cloudStatus: { signedIn: false, mode: 'demo_snapshot' },
           cloudSecretsLoaded: [],
         });
-      } else {
+      } else if (!signInHydrationInFlight) {
         void hydrateSignedInUser();
       }
     });
@@ -1144,23 +1148,32 @@ export const sztabActions = {
         });
       }
       void sztabActions.refreshIntervalsEvents();
-      void sztabActions.refreshAcceptanceStatus();
+      void sztabActions.refreshAcceptanceStatus({ localOnly: true });
     }
   },
 
   async signInCloud(email: string, password: string) {
-    const user = await signInCloudWithEmail(email, password);
-    emit(undefined, {
-      cloudStatus: { signedIn: true, userEmail: user.email, mode: 'cloud' },
-      lastMessage: `Signed in as ${user.email || 'cloud user'}. Syncing & loading cloud secrets…`,
-    });
-    await sztabActions.pullCloudNow();
-    const loaded = await sztabActions.refreshCloudSecrets();
-    await sztabActions.syncCloudNow();
-    if (loaded.length > 0) {
+    signInHydrationInFlight = true;
+    try {
+      const user = await signInCloudWithEmail(email, password);
       emit(undefined, {
-        lastMessage: `Signed in as ${user.email || 'cloud user'}. Hydrated ${loaded.length} secret(s) from Cloud Vault.`,
+        cloudStatus: { signedIn: true, userEmail: user.email, mode: 'cloud' },
+        lastMessage: `Signed in as ${user.email || 'cloud user'}. Syncing & loading cloud secrets…`,
       });
+      if (cloudSyncInFlight) {
+        await cloudSyncInFlight;
+      }
+      await sztabActions.pullCloudNow();
+      const loaded = await sztabActions.refreshCloudSecrets();
+      await sztabActions.syncCloudNow();
+      await sztabActions.refreshAcceptanceStatus();
+      if (loaded.length > 0) {
+        emit(undefined, {
+          lastMessage: `Signed in as ${user.email || 'cloud user'}. Hydrated ${loaded.length} secret(s) from Cloud Vault.`,
+        });
+      }
+    } finally {
+      signInHydrationInFlight = false;
     }
   },
 

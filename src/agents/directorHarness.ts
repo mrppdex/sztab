@@ -32,6 +32,7 @@ import {
   enforceBiegatakWeeklyVolumeCap,
   loadBiegatakMemoryAndProfile,
   proposeBiegatakSessions,
+  resolveDeepSeekMaxTokens,
   type BiegatakCoachProfile,
 } from './biegatakAdapter.ts';
 import { proposeCruxlabSessions } from './cruxlabAdapter.ts';
@@ -674,7 +675,7 @@ Return ONLY JSON:
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        max_tokens: 4096,
+        max_tokens: resolveDeepSeekMaxTokens(model),
       };
       if (!model.includes('reasoner')) {
         body.response_format = { type: 'json_object' };

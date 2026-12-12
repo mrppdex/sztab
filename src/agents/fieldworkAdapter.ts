@@ -82,9 +82,23 @@ async function tryImportModule(urls: string[]): Promise<any | null> {
   return null;
 }
 
-function getNodeCwd(): string | null {
-  const proc = (globalThis as { process?: { cwd?: () => string } }).process;
-  return typeof proc?.cwd === 'function' ? proc.cwd() : null;
+function getNodeInfo(): { isNode: boolean; cwd: string | null } {
+  const proc = (
+    globalThis as {
+      process?: { versions?: { node?: string }; cwd?: () => string };
+    }
+  ).process;
+  const isNode = Boolean(proc?.versions?.node);
+  const cwd = typeof proc?.cwd === 'function' ? proc.cwd() : null;
+  return { isNode, cwd };
+}
+
+function buildNodeSiblingUrl(segments: string[]): string | null {
+  try {
+    return new URL(segments.join('/'), import.meta.url).href;
+  } catch {
+    return null;
+  }
 }
 
 async function loadFieldworkOrchestrator(): Promise<{
@@ -95,18 +109,23 @@ async function loadFieldworkOrchestrator(): Promise<{
   ) => Promise<any>;
 } | null> {
   const isBrowser = typeof window !== 'undefined';
-  const cwd = !isBrowser ? getNodeCwd() : null;
+  const { isNode, cwd } = !isBrowser ? getNodeInfo() : { isNode: false, cwd: null };
+  const fromMeta = isNode
+    ? buildNodeSiblingUrl(['..', '..', '..', 'strength', 'coach', 'orchestrator.mjs'])
+    : null;
   const urls = isBrowser
     ? ['/strength/coach/orchestrator.mjs', '../strength/coach/orchestrator.mjs']
-    : [
-        new URL('../../../strength/coach/orchestrator.mjs', import.meta.url).href,
-        ...(cwd
-          ? [
-              `file://${cwd}/../strength/coach/orchestrator.mjs`,
-              `file://${cwd}/strength/coach/orchestrator.mjs`,
-            ]
-          : []),
-      ];
+    : isNode
+      ? [
+          ...(fromMeta ? [fromMeta] : []),
+          ...(cwd
+            ? [
+                `file://${cwd}/../strength/coach/orchestrator.mjs`,
+                `file://${cwd}/strength/coach/orchestrator.mjs`,
+              ]
+            : []),
+        ]
+      : [];
   const mod = await tryImportModule(urls);
   return typeof mod?.proposeFieldworkMicrocycle === 'function' ? mod : null;
 }
@@ -115,18 +134,23 @@ async function loadFieldworkEngine(): Promise<{
   getExerciseCatalog: () => FieldworkLibraryEntry[];
 } | null> {
   const isBrowser = typeof window !== 'undefined';
-  const cwd = !isBrowser ? getNodeCwd() : null;
+  const { isNode, cwd } = !isBrowser ? getNodeInfo() : { isNode: false, cwd: null };
+  const fromMeta = isNode
+    ? buildNodeSiblingUrl(['..', '..', '..', 'strength', 'engine.mjs'])
+    : null;
   const urls = isBrowser
     ? ['/strength/engine.mjs', '../strength/engine.mjs']
-    : [
-        new URL('../../../strength/engine.mjs', import.meta.url).href,
-        ...(cwd
-          ? [
-              `file://${cwd}/../strength/engine.mjs`,
-              `file://${cwd}/strength/engine.mjs`,
-            ]
-          : []),
-      ];
+    : isNode
+      ? [
+          ...(fromMeta ? [fromMeta] : []),
+          ...(cwd
+            ? [
+                `file://${cwd}/../strength/engine.mjs`,
+                `file://${cwd}/strength/engine.mjs`,
+              ]
+            : []),
+        ]
+      : [];
   const mod = await tryImportModule(urls);
   return typeof mod?.getExerciseCatalog === 'function' ? mod : null;
 }
@@ -620,11 +644,42 @@ export async function proposeFieldworkSessions(
         let sessions: SztabSession[] = [];
         const allScheduled = [...peerSessions];
 
+        const usedIndices = new Set<number>();
         for (let idx = 0; idx < fwRes.sessions.length; idx++) {
           const entry = fwRes.sessions[idx];
-          const assigned = hasSlotDirectives
-            ? slotDirectives!.find((sd) => sd.date === entry.date) ?? slotDirectives![idx]
-            : undefined;
+          let assigned: SlotDirective | undefined;
+          if (hasSlotDirectives) {
+            let matchIdx = slotDirectives!.findIndex(
+              (sd, i) =>
+                !usedIndices.has(i) &&
+                sd.date === entry.date &&
+                (!entry.trackId || sd.trackId === entry.trackId) &&
+                (!entry.planId || !sd.fieldworkPlanId || sd.fieldworkPlanId === entry.planId),
+            );
+            if (matchIdx === -1) {
+              matchIdx = slotDirectives!.findIndex(
+                (sd, i) =>
+                  !usedIndices.has(i) &&
+                  sd.date === entry.date &&
+                  (!entry.trackId || sd.trackId === entry.trackId),
+              );
+            }
+            if (matchIdx === -1) {
+              matchIdx = slotDirectives!.findIndex(
+                (sd, i) => !usedIndices.has(i) && sd.date === entry.date,
+              );
+            }
+            if (matchIdx === -1 && idx < slotDirectives!.length && !usedIndices.has(idx)) {
+              matchIdx = idx;
+            }
+            if (matchIdx === -1) {
+              matchIdx = slotDirectives!.findIndex((_, i) => !usedIndices.has(i));
+            }
+            if (matchIdx !== -1) {
+              usedIndices.add(matchIdx);
+              assigned = slotDirectives![matchIdx];
+            }
+          }
           const preferredIdx = config.availability.findIndex((a) => a.date === (assigned?.date ?? entry.date));
           const rawExercises: string[] = (entry.blocks || []).flatMap((b: any) =>
             (b.exercises || []).map((ex: any) => {

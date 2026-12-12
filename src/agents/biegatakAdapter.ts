@@ -481,6 +481,17 @@ function extractBiegatakAgentJson(raw: string): { sessions?: any[]; note?: strin
   }
 }
 
+export function resolveDeepSeekMaxTokens(model: string): number {
+  const normalized = String(model || '').trim().toLowerCase();
+  if (normalized.includes('flash') || normalized.includes('v4')) {
+    return 393216;
+  }
+  if (normalized.includes('reasoner')) {
+    return 65536;
+  }
+  return 8192;
+}
+
 async function runBiegatakCoachAgent(
   config: OrchestrationConfig,
   ctx: BiegatakLoadedContext,
@@ -578,7 +589,7 @@ Return ONLY JSON:
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        max_tokens: 393216,
+        max_tokens: resolveDeepSeekMaxTokens(model),
       };
       if (!model.includes('reasoner')) {
         body.response_format = { type: 'json_object' };
@@ -633,12 +644,44 @@ Return ONLY JSON:
       ? slotDirectives!.length
       : Math.min(dir.maxSessionsPerWeek, parsed.sessions.length);
 
+    const usedIndices = new Set<number>();
     for (let idx = 0; idx < loopCount; idx++) {
       const assigned = hasAssignedSlots ? slotDirectives![idx] : undefined;
-      const raw =
-        (assigned
-          ? parsed.sessions.find((s: any) => s?.date === assigned.date) ?? parsed.sessions[idx]
-          : parsed.sessions[idx]) ?? {};
+      let raw: any = {};
+      if (assigned) {
+        let matchIdx = parsed.sessions.findIndex(
+          (s: any, i: number) =>
+            !usedIndices.has(i) &&
+            s?.date === assigned.date &&
+            (!assigned.trackId || !s?.trackId || s.trackId === assigned.trackId) &&
+            (!assigned.slot || !s?.slot || s.slot === assigned.slot),
+        );
+        if (matchIdx === -1) {
+          matchIdx = parsed.sessions.findIndex(
+            (s: any, i: number) =>
+              !usedIndices.has(i) &&
+              s?.date === assigned.date &&
+              (!assigned.trackId || !s?.trackId || s.trackId === assigned.trackId),
+          );
+        }
+        if (matchIdx === -1) {
+          matchIdx = parsed.sessions.findIndex(
+            (s: any, i: number) => !usedIndices.has(i) && s?.date === assigned.date,
+          );
+        }
+        if (matchIdx === -1 && idx < parsed.sessions.length && !usedIndices.has(idx)) {
+          matchIdx = idx;
+        }
+        if (matchIdx === -1) {
+          matchIdx = parsed.sessions.findIndex((_: any, i: number) => !usedIndices.has(i));
+        }
+        if (matchIdx !== -1) {
+          usedIndices.add(matchIdx);
+          raw = parsed.sessions[matchIdx] ?? {};
+        }
+      } else {
+        raw = parsed.sessions[idx] ?? {};
+      }
       const preferredIdx = config.availability.findIndex((a) => a.date === (assigned?.date ?? raw.date));
       const desiredDur = assigned
         ? assigned.durationMin

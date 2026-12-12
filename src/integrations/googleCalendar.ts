@@ -131,11 +131,52 @@ export async function requestGoogleCalendarToken(
 export interface GCalRemoteEvent {
   id: string;
   summary?: string;
-  start?: { dateTime?: string; date?: string };
-  end?: { dateTime?: string; date?: string };
+  transparency?: string;
+  start?: { dateTime?: string; date?: string; timeZone?: string };
+  end?: { dateTime?: string; date?: string; timeZone?: string };
   extendedProperties?: {
     private?: Record<string, string>;
   };
+}
+
+function parseGCalIsoDateTime(
+  dateTimeStr: string,
+  targetTimeZone: string,
+): { date: string; time: string } | null {
+  const trimmed = dateTimeStr.trim();
+  if (!trimmed) return null;
+  const hasExplicitOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  if (hasExplicitOffset) {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: targetTimeZone,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).formatToParts(new Date(ms));
+        const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+        const y = get('year');
+        const m = get('month');
+        const d = get('day');
+        const rawH = get('hour');
+        const hh = rawH === '24' ? '00' : rawH;
+        const mm = get('minute');
+        if (y && m && d && hh && mm) {
+          return { date: `${y}-${m}-${d}`, time: `${hh}:${mm}` };
+        }
+      } catch {
+        // Fallback to string extraction below
+      }
+    }
+  }
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+  if (!match) return null;
+  return { date: match[1], time: match[2] };
 }
 
 export async function readPrimaryBusySlots(
@@ -143,9 +184,10 @@ export async function readPrimaryBusySlots(
   weekStartIso: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<CalendarBusyBlock[]> {
+  const timeZone = getLocalTimeZone();
   const timeMin = `${weekStartIso}T00:00:00Z`;
   const timeMax = `${addDaysIso(weekStartIso, 7)}T23:59:59Z`;
-  const url = `${GCAL_API_BASE}/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}`;
+  const url = `${GCAL_API_BASE}/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&timeZone=${encodeURIComponent(timeZone)}`;
 
   const res = await fetchImpl(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -156,17 +198,67 @@ export async function readPrimaryBusySlots(
 
   const data = (await res.json()) as { items?: GCalRemoteEvent[] };
   const items = data.items ?? [];
+  const blocks: CalendarBusyBlock[] = [];
 
-  return items
-    .filter((ev) => ev.start?.dateTime && ev.end?.dateTime)
-    .map((ev) => ({
-      id: ev.id,
-      date: ev.start!.dateTime!.slice(0, 10),
-      startTime: ev.start!.dateTime!.slice(11, 16),
-      endTime: ev.end!.dateTime!.slice(11, 16),
-      summary: ev.summary ?? 'Busy',
-      source: 'gcal_primary' as const,
-    }));
+  for (const ev of items) {
+    if (ev.transparency === 'transparent') continue;
+
+    if (ev.start?.date && ev.end?.date) {
+      const startDate = ev.start.date.slice(0, 10);
+      const endDate = ev.end.date.slice(0, 10);
+      let cursor = startDate;
+      for (let i = 0; i < 14 && cursor < endDate; i++) {
+        blocks.push({
+          id: i === 0 && addDaysIso(startDate, 1) >= endDate ? ev.id : `${ev.id}-${cursor}`,
+          date: cursor,
+          startTime: '00:00',
+          endTime: '23:59',
+          summary: ev.summary ?? 'Busy (All Day)',
+          source: 'gcal_primary',
+        });
+        cursor = addDaysIso(cursor, 1);
+      }
+      continue;
+    }
+
+    if (ev.start?.dateTime && ev.end?.dateTime) {
+      const startParsed = parseGCalIsoDateTime(ev.start.dateTime, ev.start.timeZone || timeZone);
+      const endParsed = parseGCalIsoDateTime(ev.end.dateTime, ev.end.timeZone || timeZone);
+      if (!startParsed || !endParsed) continue;
+
+      if (startParsed.date === endParsed.date) {
+        blocks.push({
+          id: ev.id,
+          date: startParsed.date,
+          startTime: startParsed.time,
+          endTime: endParsed.time,
+          summary: ev.summary ?? 'Busy',
+          source: 'gcal_primary',
+        });
+      } else if (endParsed.date > startParsed.date) {
+        blocks.push({
+          id: ev.id,
+          date: startParsed.date,
+          startTime: startParsed.time,
+          endTime: '23:59',
+          summary: ev.summary ?? 'Busy',
+          source: 'gcal_primary',
+        });
+        if (endParsed.time > '00:00') {
+          blocks.push({
+            id: `${ev.id}-${endParsed.date}`,
+            date: endParsed.date,
+            startTime: '00:00',
+            endTime: endParsed.time,
+            summary: ev.summary ?? 'Busy',
+            source: 'gcal_primary',
+          });
+        }
+      }
+    }
+  }
+
+  return blocks;
 }
 
 export async function ensureSztabCalendar(
@@ -263,10 +355,13 @@ function addMinutesToLocalDateTime(
 
 export function buildGCalEventBody(session: SztabSession) {
   const timeZone = getLocalTimeZone();
-  const startLocal = `${session.date}T${session.startTime}:00`;
+  const safeStartTime = /^\d{2}:\d{2}$/.test(session.startTime || '')
+    ? session.startTime
+    : '09:00';
+  const startLocal = `${session.date}T${safeStartTime}:00`;
   const endLocal = addMinutesToLocalDateTime(
     session.date,
-    session.startTime,
+    safeStartTime,
     session.durationMin,
   );
   return {

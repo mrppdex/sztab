@@ -3,6 +3,7 @@ import {
   enforceBiegatakWeeklyVolumeCap,
   enforceRunningPaceCeiling,
   proposeBiegatakSessions,
+  resolveDeepSeekMaxTokens,
   validateBiegatakWorkoutSteps,
 } from '../biegatakAdapter.ts';
 import {
@@ -930,5 +931,184 @@ describe('domain adapters & director round-table', () => {
     } finally {
       delete (globalThis as any).window;
     }
+  });
+
+  it('caps DeepSeek max_tokens per model and matches multi-session-per-day slotDirectives distinctly', async () => {
+    const demo = createDemoSnapshotState('2026-12-07');
+    const slotDirectives = [
+      {
+        id: 'slot-run-am',
+        trackId: 'running' as const,
+        sport: 'biegatak' as const,
+        rank: 1,
+        date: '2026-12-08',
+        slot: 'lunch' as const,
+        startTime: '12:30',
+        durationMin: 40,
+        priorityTier: 'primary_peak' as const,
+        rationale: 'Lunch shakeout run',
+      },
+      {
+        id: 'slot-run-pm',
+        trackId: 'running' as const,
+        sport: 'biegatak' as const,
+        rank: 2,
+        date: '2026-12-08',
+        slot: 'evening' as const,
+        startTime: '18:30',
+        durationMin: 55,
+        priorityTier: 'primary_peak' as const,
+        rationale: 'Evening threshold double',
+      },
+    ];
+
+    const capturedBodies: Array<{ model: string; max_tokens: number }> = [];
+    const buildFetch = (replySessions: any[]) =>
+      vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        if (String(url).includes('api.deepseek.com')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          capturedBodies.push({ model: parsedBody.model, max_tokens: parsedBody.max_tokens });
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      note: 'Two distinct runs on same day.',
+                      sessions: replySessions,
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 503, text: async () => 'unexpected' };
+      });
+
+    const chatCfg = {
+      ...demo.config,
+      aiProvider: 'deepseek' as const,
+      aiModel: 'deepseek-chat',
+      sportDirectives: {
+        ...demo.config.sportDirectives,
+        biegatak: { ...demo.config.sportDirectives.biegatak, maxSessionsPerWeek: 2, maxHoursPerWeek: 2.0 },
+      },
+    };
+    const chatFetch = buildFetch([
+      {
+        date: '2026-12-08',
+        slot: 'lunch',
+        durationMin: 40,
+        title: 'Lunch Easy Shakeout',
+        category: 'easy_run',
+        intensity: 'low',
+        rpe: 4,
+        rationale: 'First session on double day.',
+      },
+      {
+        date: '2026-12-08',
+        slot: 'evening',
+        durationMin: 55,
+        title: 'Evening Threshold Double',
+        category: 'threshold',
+        intensity: 'high',
+        rpe: 7,
+        rationale: 'Second session on double day.',
+      },
+    ]);
+
+    const chatRes = await proposeBiegatakSessions(
+      chatCfg,
+      [],
+      [],
+      { deepseek: 'sk-test-key' },
+      chatFetch as unknown as typeof fetch,
+      slotDirectives,
+    );
+
+    expect(capturedBodies[0].model).toBe('deepseek-chat');
+    expect(capturedBodies[0].max_tokens).toBe(8192);
+    expect(chatRes.sessions).toHaveLength(2);
+    expect(chatRes.sessions.map((s) => s.title)).toEqual([
+      'Lunch Easy Shakeout',
+      'Evening Threshold Double',
+    ]);
+    expect(chatRes.sessions[0].slot).toBe('lunch');
+    expect(chatRes.sessions[1].slot).toBe('evening');
+
+    // Also verify deepseek-reasoner caps max_tokens === 65536 and does not reuse first element when slot is omitted
+    const reasonerCfg = { ...chatCfg, aiModel: 'deepseek-reasoner' };
+    const reasonerFetch = buildFetch([
+      {
+        date: '2026-12-08',
+        durationMin: 40,
+        title: 'Double Session Alpha',
+        category: 'easy_run',
+        intensity: 'low',
+        rpe: 4,
+      },
+      {
+        date: '2026-12-08',
+        durationMin: 55,
+        title: 'Double Session Beta',
+        category: 'threshold',
+        intensity: 'high',
+        rpe: 7,
+      },
+    ]);
+
+    const reasonerRes = await proposeBiegatakSessions(
+      reasonerCfg,
+      [],
+      [],
+      { deepseek: 'sk-test-key' },
+      reasonerFetch as unknown as typeof fetch,
+      slotDirectives,
+    );
+
+    expect(capturedBodies[1].model).toBe('deepseek-reasoner');
+    expect(capturedBodies[1].max_tokens).toBe(65536);
+    expect(reasonerRes.sessions.map((s) => s.title)).toEqual([
+      'Double Session Alpha',
+      'Double Session Beta',
+    ]);
+
+    // Verify DeepSeek V4.1 models (deepseek-flash, deepseek-v4-pro) use the 384K (393216) ceiling
+    const flashCfg = { ...chatCfg, aiModel: 'deepseek-flash' };
+    const flashFetch = buildFetch([
+      {
+        date: '2026-12-08',
+        slot: 'lunch',
+        durationMin: 40,
+        title: 'Flash Lunch Run',
+        category: 'easy_run',
+        intensity: 'low',
+        rpe: 4,
+      },
+      {
+        date: '2026-12-08',
+        slot: 'evening',
+        durationMin: 55,
+        title: 'Flash Evening Run',
+        category: 'threshold',
+        intensity: 'high',
+        rpe: 7,
+      },
+    ]);
+
+    await proposeBiegatakSessions(
+      flashCfg,
+      [],
+      [],
+      { deepseek: 'sk-test-key' },
+      flashFetch as unknown as typeof fetch,
+      slotDirectives,
+    );
+
+    expect(capturedBodies[2].model).toBe('deepseek-flash');
+    expect(capturedBodies[2].max_tokens).toBe(393216);
+    expect(resolveDeepSeekMaxTokens('deepseek-v4-pro')).toBe(393216);
   });
 });

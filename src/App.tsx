@@ -37,6 +37,40 @@ import type { GCalSyncDiff, OrchestrationConfig, WhatIfScenario } from './types/
 
 type TabId = 'command' | 'calendar' | 'roundtable' | 'memory' | 'telemetry' | 'reports';
 
+declare const __APP_VERSION__: string | undefined;
+declare const __APP_GIT_DATE__: string | null | undefined;
+
+const VALID_TABS = new Set<TabId>([
+  'command',
+  'calendar',
+  'roundtable',
+  'memory',
+  'telemetry',
+  'reports',
+]);
+
+function parseTabFromHash(hash: string): TabId {
+  const slug = hash
+    .replace(/^#\/?/, '')
+    .split(/[?/]/)[0]
+    ?.trim()
+    .toLowerCase() as TabId | undefined;
+  return slug && VALID_TABS.has(slug) ? slug : 'command';
+}
+
+function readInitialAppMeta(): { version: string; gitUpdatedAt: string | null } {
+  const version =
+    typeof __APP_VERSION__ !== 'undefined' && typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
+      ? __APP_VERSION__.trim()
+      : '0.1.0';
+  const rawDate =
+    typeof __APP_GIT_DATE__ !== 'undefined' && typeof __APP_GIT_DATE__ === 'string'
+      ? __APP_GIT_DATE__.trim()
+      : '';
+  const gitUpdatedAt = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
+  return { version, gitUpdatedAt };
+}
+
 const TABS: Array<{ id: TabId; label: string; icon: typeof SlidersHorizontal }> = [
   { id: 'command', label: 'Command & Priorities', icon: SlidersHorizontal },
   { id: 'calendar', label: 'Calendar & Causal Arcs', icon: Calendar },
@@ -48,7 +82,12 @@ const TABS: Array<{ id: TabId; label: string; icon: typeof SlidersHorizontal }> 
 
 export default function App() {
   const store = useSztabStore();
-  const [activeTab, setActiveTab] = useState<TabId>('command');
+  const [activeTab, setActiveTabState] = useState<TabId>(() =>
+    typeof window !== 'undefined' ? parseTabFromHash(window.location.hash) : 'command',
+  );
+  const [appMeta, setAppMeta] = useState<{ version: string; gitUpdatedAt: string | null }>(
+    readInitialAppMeta,
+  );
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>(
     DEFAULT_WHAT_IF_SCENARIOS[0].id,
   );
@@ -59,6 +98,54 @@ export default function App() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const authDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const setActiveTab = (nextTab: TabId) => {
+    setActiveTabState(nextTab);
+    if (typeof window !== 'undefined') {
+      const targetHash = `#${nextTab}`;
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => {
+      setActiveTabState(parseTabFromHash(window.location.hash));
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  // Refresh version & git update date from host manifest when available (never clobbering a valid build-time date with null)
+  useEffect(() => {
+    if (typeof fetch !== 'function') return;
+    let cancelled = false;
+    fetch('/shared/app-versions.json', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { apps?: Record<string, { version?: string; gitUpdatedAt?: string | null }> } | null) => {
+        if (cancelled) return;
+        const entry = data?.apps?.sztab;
+        if (!entry) return;
+        setAppMeta((prev) => ({
+          version:
+            typeof entry.version === 'string' && entry.version.trim()
+              ? entry.version.trim()
+              : prev.version,
+          gitUpdatedAt:
+            typeof entry.gitUpdatedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.gitUpdatedAt.trim())
+              ? entry.gitUpdatedAt.trim()
+              : prev.gitUpdatedAt,
+        }));
+      })
+      .catch(() => {
+        // Keep build-time metadata cleanly
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Hydrate existing PAWEL-DOS / Netlify Identity session on startup
   useEffect(() => {
@@ -76,17 +163,22 @@ export default function App() {
   }, [authDialogOpen]);
 
   // Ensure initial What-If comparison is populated
+  const { whatIfComparisons, runWhatIf } = store;
   useEffect(() => {
     const scenario =
       DEFAULT_WHAT_IF_SCENARIOS.find((s) => s.id === selectedScenarioId) ??
       DEFAULT_WHAT_IF_SCENARIOS[0];
     if (
       scenario &&
-      !store.whatIfComparisons.some((c) => c.scenarioId === scenario.id)
+      !whatIfComparisons.some((c) => c.scenarioId === scenario.id)
     ) {
-      store.runWhatIf(scenario);
+      runWhatIf(scenario);
     }
-  }, [selectedScenarioId, store]);
+  }, [selectedScenarioId, whatIfComparisons, runWhatIf]);
+
+  const versionLabel = `v${appMeta.version} · ${
+    appMeta.gitUpdatedAt ? `updated ${appMeta.gitUpdatedAt}` : 'git date unavailable'
+  }`;
 
   const gcalDiff: GCalSyncDiff = useMemo(
     () => ({
@@ -186,6 +278,9 @@ export default function App() {
                   </h1>
                   <span className="hidden sm:inline-block rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase text-[var(--text-muted)]">
                     Kinetic Command Staff
+                  </span>
+                  <span className="hidden lg:inline-block rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--text-muted)]">
+                    {versionLabel}
                   </span>
                 </div>
                 <p className="text-[11px] text-[var(--text-muted)]">
@@ -559,6 +654,13 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <footer className="mx-auto w-full max-w-[1440px] px-4 sm:px-6 pb-4 pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/60 text-[11px] text-[var(--text-muted)] no-print">
+        <span>SZTAB · Multi-Sport Training Orchestrator</span>
+        <span data-testid="app-version-meta" className="font-mono-num">
+          {versionLabel}
+        </span>
+      </footer>
 
       <dialog
         ref={authDialogRef}

@@ -127,11 +127,24 @@ async function loadCruxlabOrchestrator(): Promise<{
   ) => Promise<any>;
 } | null> {
   if (typeof window !== 'undefined') return null;
+  const proc = (
+    globalThis as {
+      process?: { versions?: { node?: string }; cwd?: () => string };
+    }
+  ).process;
+  if (!proc?.versions?.node) return null;
   try {
-    const proc = (globalThis as { process?: { cwd?: () => string } }).process;
-    const cwd = typeof proc?.cwd === 'function' ? proc.cwd() : null;
+    const cwd = typeof proc.cwd === 'function' ? proc.cwd() : null;
+    const relPath = ['..', '..', '..', 'cruxlab', 'src', 'coach', 'orchestrator.ts'].join('/');
+    const fromMeta = (() => {
+      try {
+        return new URL(relPath, import.meta.url).href;
+      } catch {
+        return null;
+      }
+    })();
     const urls = [
-      new URL('../../../cruxlab/src/coach/orchestrator.ts', import.meta.url).href,
+      ...(fromMeta ? [fromMeta] : []),
       ...(cwd
         ? [
             `file://${cwd}/../cruxlab/src/coach/orchestrator.ts`,
@@ -270,9 +283,26 @@ export async function proposeCruxlabSessions(
 
       if (Array.isArray(cruxRes?.sessions) && cruxRes.sessions.length > 0) {
         const sessions: SztabSession[] = [];
+        const usedIndices = new Set<number>();
         for (let idx = 0; idx < cruxRes.sessions.length; idx++) {
           const cs = cruxRes.sessions[idx];
-          const assigned = hasSlotDirectives ? slotDirectives![idx] : undefined;
+          let assigned: SlotDirective | undefined;
+          if (hasSlotDirectives) {
+            const csDate = cs.orchestratedMeta?.sessionDate;
+            let matchIdx = csDate
+              ? slotDirectives!.findIndex((sd, i) => !usedIndices.has(i) && sd.date === csDate)
+              : -1;
+            if (matchIdx === -1 && idx < slotDirectives!.length && !usedIndices.has(idx)) {
+              matchIdx = idx;
+            }
+            if (matchIdx === -1) {
+              matchIdx = slotDirectives!.findIndex((_, i) => !usedIndices.has(i));
+            }
+            if (matchIdx !== -1) {
+              usedIndices.add(matchIdx);
+              assigned = slotDirectives![matchIdx];
+            }
+          }
           const date = assigned?.date ?? cs.orchestratedMeta?.sessionDate ?? addDaysIso(config.weekStartIso, cs.dayOfWeek ?? idx);
           const nearFinger = isWithin48hOfFingerboard(date, derivedFingerDates);
           const dur = assigned?.durationMin ?? Math.max(30, Number(cs.targetDurationMin) || 60);

@@ -631,59 +631,90 @@ export function buildBiegatakOrchestratedPlan(state: SztabPersistedState) {
   };
 }
 
-export function buildFieldworkOrchestratedSchedule(state: SztabPersistedState) {
+function buildFieldworkScheduleEntry(
+  state: SztabPersistedState,
+  s: SztabSession,
+): Record<string, unknown> {
   const tier = state.config.sportDirectives.fieldwork.priorityTier;
   const climbingExcluded =
     !state.config.sportDirectives.cruxlab.included ||
     state.config.sportDirectives.cruxlab.priorityTier === 'excluded';
-  const strengthSessions = state.sessions.filter((s) => s.sport === 'fieldwork');
+  const isLower = s.category === 'strength_lower' || s.category === 'hybrid_power';
+  const isUpper = s.category === 'strength_upper' || s.category === 'climbing_antagonist';
+  const planId =
+    s.fieldworkPlanId ||
+    (s.category === 'mobility'
+      ? 'hands'
+      : isLower
+        ? 'run'
+        : isUpper
+          ? 'cali'
+          : 'cali');
+  const effortId =
+    s.intensity === 'high' || s.intensity === 'max'
+      ? 'hard'
+      : s.intensity === 'low'
+        ? 'easy'
+        : 'moderate';
+  return {
+    id: s.id || `sztab-fw-${s.date}`,
+    sztabSessionId: s.id,
+    date: s.date,
+    slot: s.slot,
+    startTime: s.startTime,
+    planId,
+    ...(s.fieldworkClimbFocus ? { climbFocus: s.fieldworkClimbFocus } : {}),
+    ...(s.trackId ? { trackId: s.trackId } : {}),
+    variantId: 'classic',
+    effortId,
+    minutes: Math.max(15, Math.min(90, Math.round(s.durationMin))),
+    title: s.title,
+    focus: state.config.fieldworkSubFocus,
+    rationale: s.rationale,
+    priorityTier: tier,
+    orchestratedBy: 'sztab',
+    suppressFingerboard: climbingExcluded,
+    capLowerEccentric:
+      state.config.sportDirectives.biegatak.included &&
+      state.config.sportDirectives.biegatak.priorityTier === 'primary_peak',
+    ...(s.fieldworkGearMode ? { gearMode: s.fieldworkGearMode } : {}),
+    ...(Array.isArray(s.fieldworkEquipmentIds) ? { equipmentIds: s.fieldworkEquipmentIds } : {}),
+    ...(s.fieldworkEquipmentLabel ? { equipmentLabel: s.fieldworkEquipmentLabel } : {}),
+    ...(s.fieldworkEquipmentRationale ? { equipmentRationale: s.fieldworkEquipmentRationale } : {}),
+    ...(Array.isArray(s.exercises) ? { exercises: s.exercises } : {}),
+    ...(Array.isArray(s.exerciseIds) ? { exerciseIds: s.exerciseIds } : {}),
+    ...(Array.isArray(s.fieldworkBlocks) ? { blocks: s.fieldworkBlocks } : {}),
+  };
+}
+
+export function buildFieldworkOrchestratedSessions(
+  state: SztabPersistedState,
+): Array<Record<string, unknown>> {
+  return state.sessions
+    .filter((s) => s.sport === 'fieldwork')
+    .map((s) => buildFieldworkScheduleEntry(state, s));
+}
+
+export function buildFieldworkOrchestratedSchedule(state: SztabPersistedState) {
+  const entries = buildFieldworkOrchestratedSessions(state);
   const schedule: Record<string, Record<string, unknown>> = {};
 
-  for (const s of strengthSessions) {
-    const isLower = s.category === 'strength_lower' || s.category === 'hybrid_power';
-    const isUpper = s.category === 'strength_upper' || s.category === 'climbing_antagonist';
-    const planId =
-      s.fieldworkPlanId ||
-      (s.category === 'mobility'
-        ? 'hands'
-        : isLower
-          ? 'run'
-          : isUpper
-            ? 'cali'
-            : 'cali');
-    const effortId =
-      s.intensity === 'high' || s.intensity === 'max'
-        ? 'hard'
-        : s.intensity === 'low'
-          ? 'easy'
-          : 'moderate';
-    schedule[s.date] = {
-      id: `sztab-fw-${s.date}`,
-      date: s.date,
-      planId,
-      ...(s.fieldworkClimbFocus ? { climbFocus: s.fieldworkClimbFocus } : {}),
-      ...(s.trackId ? { trackId: s.trackId } : {}),
-      variantId: 'classic',
-      effortId,
-      minutes: Math.max(15, Math.min(90, Math.round(s.durationMin))),
-      title: s.title,
-      focus: state.config.fieldworkSubFocus,
-      rationale: s.rationale,
-      priorityTier: tier,
-      orchestratedBy: 'sztab',
-      suppressFingerboard: climbingExcluded,
-      capLowerEccentric:
-        state.config.sportDirectives.biegatak.included &&
-        state.config.sportDirectives.biegatak.priorityTier === 'primary_peak',
-      ...(s.fieldworkGearMode ? { gearMode: s.fieldworkGearMode } : {}),
-      ...(Array.isArray(s.fieldworkEquipmentIds) ? { equipmentIds: s.fieldworkEquipmentIds } : {}),
-      ...(s.fieldworkEquipmentLabel ? { equipmentLabel: s.fieldworkEquipmentLabel } : {}),
-      ...(s.fieldworkEquipmentRationale ? { equipmentRationale: s.fieldworkEquipmentRationale } : {}),
-      ...(Array.isArray(s.exercises) ? { exercises: s.exercises } : {}),
-      ...(Array.isArray(s.exerciseIds) ? { exerciseIds: s.exerciseIds } : {}),
-      ...(Array.isArray(s.fieldworkBlocks) ? { blocks: s.fieldworkBlocks } : {}),
-    };
+  for (const entry of entries) {
+    const dateKey = String(entry.date || '');
+    if (dateKey) {
+      schedule[dateKey] = entry;
+    }
   }
+  Object.defineProperty(schedule, 'sessions', {
+    value: entries,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(schedule, 'scheduleSessions', {
+    value: entries,
+    enumerable: false,
+    configurable: true,
+  });
   return schedule;
 }
 
@@ -910,6 +941,28 @@ export function writeSharedMemoriesMirror(memories: DirectorMemoryItem[]): void 
   }
 }
 
+function buildFieldworkDecisionsMap(
+  strengthSessions: SztabSession[],
+  ledger: SztabAcceptanceLedger,
+): Record<string, 'pending' | 'accepted' | 'rejected'> {
+  const fwDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
+  const countByDate = new Map<string, number>();
+  for (const s of strengthSessions) {
+    countByDate.set(s.date, (countByDate.get(s.date) ?? 0) + 1);
+  }
+  for (const s of strengthSessions) {
+    const status = ledger[s.id]?.status ?? 'pending';
+    fwDecisions[s.id] = status;
+    if (s.trackId) {
+      fwDecisions[`${s.date}|${s.trackId}`] = status;
+    }
+    if ((countByDate.get(s.date) ?? 0) === 1) {
+      fwDecisions[s.date] = status;
+    }
+  }
+  return fwDecisions;
+}
+
 export function writeCrossAppLocalMirrors(
   state: SztabPersistedState,
 ): void {
@@ -947,10 +1000,7 @@ export function writeCrossAppLocalMirrors(
   for (const s of runSessions) {
     btDecisions[s.id] = nextLedger[s.id]?.status ?? 'pending';
   }
-  const fwDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
-  for (const s of strengthSessions) {
-    fwDecisions[s.date] = nextLedger[s.id]?.status ?? 'pending';
-  }
+  const fwDecisions = buildFieldworkDecisionsMap(strengthSessions, nextLedger);
 
   try {
     // 1. Legacy SZTAB mirror keys (with proposalId & pending status)
@@ -967,7 +1017,7 @@ export function writeCrossAppLocalMirrors(
       }),
     );
     const fwSchedule = buildFieldworkOrchestratedSchedule(state);
-    const fwSessionsList = Object.values(fwSchedule);
+    const fwSessionsList = buildFieldworkOrchestratedSessions(state);
     const fwRationale =
       state.config.directorPrompt?.trim() ||
       `SZTAB orchestrated ${fwSessionsList.length} Fieldwork session(s).`;
@@ -985,6 +1035,7 @@ export function writeCrossAppLocalMirrors(
         rationale: fwRationale,
         syncedAt: approvedAt,
         sessions: fwSessionsList,
+        scheduleSessions: fwSessionsList,
         schedule: fwSchedule,
       }),
     );
@@ -1031,6 +1082,7 @@ export function writeCrossAppLocalMirrors(
           acceptanceStatus: 'pending',
           rationale: fwRationale,
           sessions: fwSessionsList,
+          scheduleSessions: fwSessionsList,
           schedule: fwSchedule,
           decisions: fwDecisions,
         };
@@ -1531,18 +1583,37 @@ async function pushApprovedPlanToSiblingAppsCloud(
       const nextState = mutate(baseState);
       if (!nextState) return;
 
-      await fetchFn(`/api/sync/state/${appId}`, {
-        method: 'PUT',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          baseRevision: body.revision,
-          schemaVersion: 1,
-          deviceId,
-          clientUpdatedAt: nowIso,
-          state: nextState,
-        }),
-      });
+      const putAttempt = (rev: number, statePayload: Record<string, any>) =>
+        fetchFn(`/api/sync/state/${appId}`, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseRevision: rev,
+            schemaVersion: 1,
+            deviceId,
+            clientUpdatedAt: nowIso,
+            state: statePayload,
+          }),
+        });
+
+      const putRes = await putAttempt(body.revision, nextState);
+      if (putRes.status === 409) {
+        const conflict = (await putRes.json().catch(() => null)) as {
+          serverRevision?: number;
+          revision?: number;
+          serverState?: Record<string, any> | null;
+          state?: Record<string, any> | null;
+        } | null;
+        const serverRev = Number(conflict?.serverRevision ?? conflict?.revision ?? body.revision);
+        const rawServerState = conflict?.serverState ?? conflict?.state;
+        const retryBaseState =
+          rawServerState && typeof rawServerState === 'object' ? rawServerState : {};
+        const retryState = mutate(retryBaseState);
+        if (retryState) {
+          await putAttempt(serverRev, retryState);
+        }
+      }
     } catch {
       // Best-effort sibling cloud sync
     }
@@ -1555,10 +1626,10 @@ async function pushApprovedPlanToSiblingAppsCloud(
   for (const s of state.sessions.filter((x) => x.sport === 'biegatak')) {
     btDecisions[s.id] = ledger[s.id]?.status ?? 'pending';
   }
-  const fwDecisions: Record<string, 'pending' | 'accepted' | 'rejected'> = {};
-  for (const s of state.sessions.filter((x) => x.sport === 'fieldwork')) {
-    fwDecisions[s.date] = ledger[s.id]?.status ?? 'pending';
-  }
+  const fwDecisions = buildFieldworkDecisionsMap(
+    state.sessions.filter((x) => x.sport === 'fieldwork'),
+    ledger,
+  );
 
   await Promise.all([
     patchRemoteAppState('biegatak', (remoteState) => ({
@@ -1577,7 +1648,7 @@ async function pushApprovedPlanToSiblingAppsCloud(
     })),
     patchRemoteAppState('fieldwork', (remoteState) => {
       const fwSchedule = buildFieldworkOrchestratedSchedule(state);
-      const fwSessionsList = Object.values(fwSchedule);
+      const fwSessionsList = buildFieldworkOrchestratedSessions(state);
       const fwRationale =
         state.config.directorPrompt?.trim() ||
         `SZTAB orchestrated ${fwSessionsList.length} Fieldwork session(s).`;
@@ -1595,6 +1666,7 @@ async function pushApprovedPlanToSiblingAppsCloud(
             acceptanceStatus: 'pending',
             rationale: fwRationale,
             sessions: fwSessionsList,
+            scheduleSessions: fwSessionsList,
             schedule: fwSchedule,
             decisions: fwDecisions,
           },
@@ -2193,20 +2265,95 @@ export async function loadIntervalsPlannedEvents(
   return cached;
 }
 
+function parseNoteContext(raw: unknown): Record<string, any> | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, any>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, any>;
+  }
+  return null;
+}
+
 export async function syncCrossCoachMemories(
   existingMemories: DirectorMemoryItem[] = [],
   deletedMemoryIds: Record<string, number> = {},
-  _fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = fetch,
+  options: { signedIn?: boolean; getUserFn?: () => Promise<CloudIdentityUser | null> } = {},
 ): Promise<{ memories: DirectorMemoryItem[]; addedCount: number }> {
+  const candidates: DirectorMemoryItem[] = [];
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && isDirectorOwnedMemory(item)) {
+            candidates.push(item as DirectorMemoryItem);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage parse errors
+    }
+  }
+
+  const hasCustomFetch = typeof fetchImpl === 'function' && fetchImpl !== fetch;
+  const shouldFetchCloud =
+    typeof fetchImpl === 'function' &&
+    (options.signedIn !== undefined
+      ? options.signedIn
+      : hasCustomFetch || (await getCloudIdentityUser({ getUserFn: options.getUserFn })) !== null);
+
+  if (shouldFetchCloud) {
+    try {
+      const res = await fetchImpl('/api/sync/state/sztab', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          state?: { directorMemories?: DirectorMemoryItem[] } | null;
+        } | null;
+        const remoteMems = body?.state?.directorMemories;
+        if (Array.isArray(remoteMems)) {
+          for (const item of remoteMems) {
+            if (item && typeof item === 'object' && isDirectorOwnedMemory(item)) {
+              candidates.push(item);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore network errors
+    }
+  }
+
+  const base = mergeDirectorMemoryBanks(existingMemories, [], deletedMemoryIds);
+  const merged = mergeDirectorMemoryBanks(base, candidates, deletedMemoryIds);
+  const existingKeys = new Set(base.map((m) => normalizeMemoryFactKey(m.fact)));
+  const addedCount = merged.filter((m) => !existingKeys.has(normalizeMemoryFactKey(m.fact))).length;
+
   return {
-    memories: mergeDirectorMemoryBanks(existingMemories, [], deletedMemoryIds),
-    addedCount: 0,
+    memories: merged,
+    addedCount,
   };
 }
 
 export async function hydrateAcceptanceStatus(
   state: SztabPersistedState,
   fetchImpl: typeof fetch = fetch,
+  options: { signedIn?: boolean; getUserFn?: () => Promise<CloudIdentityUser | null> } = {},
 ): Promise<{
   acceptanceLedger: SztabAcceptanceLedger;
   sessions: SztabSession[];
@@ -2246,6 +2393,68 @@ export async function hydrateAcceptanceStatus(
     }
   };
 
+  const applyFieldworkPending = (
+    pendingFw: {
+      decisions?: Record<string, unknown>;
+      sessions?: Array<{ id?: string; sztabSessionId?: string; acceptanceStatus?: string; status?: string; decidedAt?: string }>;
+      pushedAt?: string;
+      proposalId?: string;
+    } | null | undefined,
+    allowPendingStatus: boolean,
+  ) => {
+    if (!pendingFw || typeof pendingFw !== 'object') return;
+    if (Array.isArray(pendingFw.sessions)) {
+      for (const fs of pendingFw.sessions) {
+        const sid = fs?.sztabSessionId || fs?.id;
+        const status = fs?.acceptanceStatus ?? fs?.status;
+        if (sid && (status === 'accepted' || status === 'rejected' || (allowPendingStatus && status === 'pending'))) {
+          applyDecision(sid, status, fs?.decidedAt || pendingFw.pushedAt, pendingFw.proposalId);
+        }
+      }
+    }
+    if (!pendingFw.decisions || typeof pendingFw.decisions !== 'object') return;
+    const entries = Object.entries(pendingFw.decisions).filter(
+      ([, st]) => st === 'accepted' || st === 'rejected' || (allowPendingStatus && st === 'pending'),
+    ) as Array<[string, 'pending' | 'accepted' | 'rejected']>;
+
+    const matchedSessionIds = new Set<string>();
+    const dateOnlyEntries: Array<[string, 'pending' | 'accepted' | 'rejected']> = [];
+
+    for (const [key, st] of entries) {
+      const exactById = state.sessions.find((s) => s.sport === 'fieldwork' && s.id === key);
+      if (exactById) {
+        matchedSessionIds.add(exactById.id);
+        applyDecision(exactById.id, st, pendingFw.pushedAt, pendingFw.proposalId);
+        continue;
+      }
+      if (key.includes('|')) {
+        const [datePart, trackPart] = key.split('|');
+        const byComposite = state.sessions.find(
+          (s) => s.sport === 'fieldwork' && s.date === datePart && s.trackId === trackPart,
+        );
+        if (byComposite) {
+          matchedSessionIds.add(byComposite.id);
+          applyDecision(byComposite.id, st, pendingFw.pushedAt, pendingFw.proposalId);
+        }
+        continue;
+      }
+      dateOnlyEntries.push([key, st]);
+    }
+
+    for (const [dateIso, st] of dateOnlyEntries) {
+      const sameDay = state.sessions.filter((s) => s.sport === 'fieldwork' && s.date === dateIso);
+      if (sameDay.length === 1) {
+        applyDecision(sameDay[0].id, st, pendingFw.pushedAt, pendingFw.proposalId);
+      } else if (sameDay.length > 1) {
+        for (const s of sameDay) {
+          if (!matchedSessionIds.has(s.id)) {
+            applyDecision(s.id, st, pendingFw.pushedAt, pendingFw.proposalId);
+          }
+        }
+      }
+    }
+  };
+
   // 1. Read local sibling stores
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
@@ -2265,15 +2474,7 @@ export async function hydrateAcceptanceStatus(
     try {
       const fwRaw = window.localStorage.getItem(FIELDWORK_ADAPTIVE_KEY);
       const fw = fwRaw ? JSON.parse(fwRaw) : null;
-      const pendingFw = fw?.pendingSztabProposal;
-      if (pendingFw?.decisions && typeof pendingFw.decisions === 'object') {
-        for (const [dateIso, st] of Object.entries(pendingFw.decisions)) {
-          if (st === 'accepted' || st === 'rejected' || st === 'pending') {
-            const match = state.sessions.find((s) => s.sport === 'fieldwork' && s.date === dateIso);
-            if (match) applyDecision(match.id, st, pendingFw.pushedAt, pendingFw.proposalId);
-          }
-        }
-      }
+      applyFieldworkPending(fw?.pendingSztabProposal, true);
     } catch {
       // Ignore
     }
@@ -2293,8 +2494,15 @@ export async function hydrateAcceptanceStatus(
     }
   }
 
-  // 2. Best-effort cloud fetch for sibling states & plan_acceptance notes
-  if (typeof fetchImpl === 'function') {
+  // 2. Best-effort cloud fetch for sibling states & plan_acceptance notes (signed-in or explicit custom fetchImpl)
+  const hasCustomFetch = typeof fetchImpl === 'function' && fetchImpl !== fetch;
+  const shouldFetchCloud =
+    typeof fetchImpl === 'function' &&
+    (options.signedIn !== undefined
+      ? options.signedIn
+      : hasCustomFetch || (await getCloudIdentityUser({ getUserFn: options.getUserFn })) !== null);
+
+  if (shouldFetchCloud) {
     const [btCloud, fwCloud, cxCloud, ctxCloud] = await Promise.all([
       fetchImpl('/api/sync/state/biegatak', { method: 'GET', credentials: 'same-origin' })
         .then((r) => (r.ok ? r.json() : null))
@@ -2319,15 +2527,7 @@ export async function hydrateAcceptanceStatus(
       }
     }
 
-    const fwPending = fwCloud?.state?.adaptive?.pendingSztabProposal;
-    if (fwPending?.decisions && typeof fwPending.decisions === 'object') {
-      for (const [dateIso, st] of Object.entries(fwPending.decisions)) {
-        if (st === 'accepted' || st === 'rejected') {
-          const match = state.sessions.find((s) => s.sport === 'fieldwork' && s.date === dateIso);
-          if (match) applyDecision(match.id, st, fwPending.pushedAt, fwPending.proposalId);
-        }
-      }
-    }
+    applyFieldworkPending(fwCloud?.state?.adaptive?.pendingSztabProposal, false);
 
     const cxPending = cxCloud?.state?.pendingSztabProposal;
     if (Array.isArray(cxPending?.sessions)) {
@@ -2340,15 +2540,56 @@ export async function hydrateAcceptanceStatus(
 
     if (Array.isArray(ctxCloud?.activePeerNotes)) {
       for (const note of ctxCloud.activePeerNotes) {
-        const ctx = note?.context;
+        const ctx = parseNoteContext(note?.context ?? note?.context_json);
         if (ctx?.kind === 'plan_acceptance' && ctx?.decisions && typeof ctx.decisions === 'object') {
-          for (const [key, st] of Object.entries(ctx.decisions as Record<string, unknown>)) {
-            if (st !== 'accepted' && st !== 'rejected') continue;
-            const match =
-              state.sessions.find((s) => s.id === key) ??
-              state.sessions.find((s) => s.date === key && s.sport === String(note.from_app || '').toLowerCase());
-            if (match) {
-              applyDecision(match.id, st, note.created_at, typeof ctx.proposalId === 'string' ? ctx.proposalId : undefined);
+          const fromApp = String(note.from_app || '').toLowerCase();
+          const noteProposalId = typeof ctx.proposalId === 'string' ? ctx.proposalId : undefined;
+          const decisionEntries = Object.entries(ctx.decisions as Record<string, unknown>).filter(
+            ([, st]) => st === 'accepted' || st === 'rejected',
+          ) as Array<[string, 'accepted' | 'rejected']>;
+
+          const matchedSessionIds = new Set<string>();
+          const dateOnlyEntries: Array<[string, 'accepted' | 'rejected']> = [];
+
+          for (const [key, st] of decisionEntries) {
+            const exactById = state.sessions.find((s) => s.id === key);
+            if (exactById) {
+              matchedSessionIds.add(exactById.id);
+              applyDecision(exactById.id, st, note.created_at, noteProposalId);
+              continue;
+            }
+            if (key.includes('|')) {
+              const [datePart, trackPart] = key.split('|');
+              const byComposite = state.sessions.find(
+                (s) =>
+                  s.date === datePart &&
+                  s.trackId === trackPart &&
+                  (!fromApp || s.sport === fromApp),
+              );
+              if (byComposite) {
+                matchedSessionIds.add(byComposite.id);
+                applyDecision(byComposite.id, st, note.created_at, noteProposalId);
+              }
+              continue;
+            }
+            dateOnlyEntries.push([key, st]);
+          }
+
+          for (const [dateKey, st] of dateOnlyEntries) {
+            const sameDay = state.sessions.filter(
+              (s) => s.date === dateKey && (!fromApp || s.sport === fromApp),
+            );
+            if (sameDay.length === 0) continue;
+            const anyMatchedOnDate = sameDay.some((s) => matchedSessionIds.has(s.id));
+            if (anyMatchedOnDate) continue;
+            if (sameDay.length === 1) {
+              applyDecision(sameDay[0].id, st, note.created_at, noteProposalId);
+            } else {
+              for (const s of sameDay) {
+                if (!matchedSessionIds.has(s.id)) {
+                  applyDecision(s.id, st, note.created_at, noteProposalId);
+                }
+              }
             }
           }
         }

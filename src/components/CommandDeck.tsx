@@ -885,6 +885,8 @@ export function CommandDeck({
               className="w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 font-mono-num text-xs text-[var(--text-primary)]"
             />
             <datalist id="sztab-ai-models">
+              <option value="deepseek-flash" />
+              <option value="deepseek-v4-pro" />
               <option value="deepseek-chat" />
               <option value="deepseek-reasoner" />
               <option value="gemini-2.5-flash" />

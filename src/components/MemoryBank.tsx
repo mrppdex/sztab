@@ -369,7 +369,7 @@ export function MemoryBank({
         {/* Memory Cards */}
         {filteredMemories.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--text-muted)]">
-            No memories match this filter yet. Add a personal rule above or click <strong>Sync All Coaches</strong> to import insights from BiegaTak, Fieldwork, and CruxLab.
+            No director rules or memories match this filter yet. Add a rule or constraint above, or confirm a memory suggestion after a Round-Table run.
           </div>
         ) : (
           <div className="space-y-2">
