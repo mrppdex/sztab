@@ -271,6 +271,90 @@ describe('readOnlyLoader & strict read-only guarantees', () => {
     expect(snapshot.intervalsEvents.length).toBe(1);
   });
 
+  it('resolves CruxLab sessions from orchestratedMeta.sessionDate and week.startDate + dayOfWeek', async () => {
+    const mockFetch = async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/sync/state/cruxlab') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              activePlan: {
+                orchestratedMeta: { orchestratedBy: 'climbing', origin: 'coach', syncedAt: '2026-12-07T08:00:00Z' },
+                weeks: [
+                  {
+                    weekNumber: 1,
+                    startDate: '2026-12-07',
+                    sessions: [
+                      {
+                        id: 'cl-meta-date',
+                        dayOfWeek: 0,
+                        discipline: 'boulder',
+                        title: 'Power Bouldering',
+                        focus: 'Limit recruitment',
+                        targetDurationMin: 75,
+                        targetRpe: 8,
+                        estimatedSrpe: 600,
+                        estimatedFingerLoad: 48,
+                        blocks: [{ name: 'Max Hangs 20mm' }, { title: 'Limit Bouldering' }],
+                        orchestratedMeta: {
+                          orchestratedBy: 'climbing',
+                          origin: 'coach',
+                          sessionDate: '2026-12-09',
+                        },
+                      },
+                      {
+                        id: 'cl-dow-only',
+                        dayOfWeek: 4,
+                        discipline: 'lead',
+                        title: 'Aerobic Cap Circuits',
+                        focus: '4x4 endurance',
+                        targetDurationMin: 60,
+                        targetRpe: 6,
+                      },
+                    ],
+                  },
+                ],
+              },
+              sessionLogs: [
+                {
+                  id: 'log-meta',
+                  plannedDate: '2026-12-09',
+                  loggedAt: '2026-12-09T20:00:00Z',
+                  durationMinutes: 75,
+                  srpe: 580,
+                  rpe: 8,
+                  discipline: 'boulder',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const snapshot = await loadReadOnlyLiveSnapshot({
+      weekStartIso: '2026-12-07',
+      getUserFn: async () => ({ id: 'u1', email: 'pawel@example.com' }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    const s1 = snapshot.sessions.find((s) => s.id === 'cl-meta-date');
+    const s2 = snapshot.sessions.find((s) => s.id === 'cl-dow-only');
+    expect(s1).toBeDefined();
+    expect(s1?.date).toBe('2026-12-09');
+    expect(s1?.durationMin).toBe(75);
+    expect(s1?.rpe).toBe(8);
+    expect(s1?.completed).toBe(true);
+    expect(s1?.exercises).toEqual(['Max Hangs 20mm', 'Limit Bouldering']);
+
+    expect(s2).toBeDefined();
+    expect(s2?.date).toBe('2026-12-11');
+    expect(s2?.durationMin).toBe(60);
+    expect(s2?.origin).toBe('coach');
+  });
+
   it('maps backward-compat hash aliases accurately', () => {
     expect(parseTabFromHash('#overview')).toBe('overview');
     expect(parseTabFromHash('#command')).toBe('overview');

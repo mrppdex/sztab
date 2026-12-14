@@ -239,6 +239,9 @@ function inferSlotFromTime(startTime?: string, rawSlot?: unknown): TimeSlot {
   if (rawSlot === 'lunch' || rawSlot === 'evening' || rawSlot === 'anytime') {
     return rawSlot;
   }
+  const slotUpper = typeof rawSlot === 'string' ? rawSlot.trim().toUpperCase() : '';
+  if (slotUpper === 'AM') return 'lunch';
+  if (slotUpper === 'PM') return 'evening';
   if (startTime) {
     const hour = Number(startTime.split(':')[0]);
     if (Number.isFinite(hour)) {
@@ -247,6 +250,25 @@ function inferSlotFromTime(startTime?: string, rawSlot?: unknown): TimeSlot {
     }
   }
   return 'anytime';
+}
+
+function resolveCruxlabSessionDate(
+  week: Record<string, unknown>,
+  raw: Record<string, unknown>,
+  meta: Record<string, unknown>,
+): string | null {
+  const direct = normalizeIsoDate(raw.date || raw.scheduledDate);
+  if (direct) return direct;
+  const metaDate = normalizeIsoDate(meta.sessionDate || raw.sessionDate);
+  if (metaDate) return metaDate;
+  const weekStart = normalizeIsoDate(week.startDate);
+  if (weekStart) {
+    const weekMonday = getMondayIso(new Date(`${weekStart}T00:00:00Z`));
+    const dowRaw = num(raw.dayOfWeek, 0);
+    const dow = Math.max(0, Math.min(6, Math.round(dowRaw)));
+    return addDaysIso(weekMonday, dow);
+  }
+  return null;
 }
 
 function normalizeIntensity(
@@ -497,7 +519,7 @@ function parseBiegatakState(
       intensity,
       rpe,
       systemLoad,
-      rationale: str(raw.rationale || raw.description, 'BiegaTak orchestrated session.'),
+      rationale: str(raw.rationale || raw.focus || raw.description, 'BiegaTak orchestrated session.'),
       priorityTier: (str(raw.priorityTier, 'primary_peak') as PriorityTier),
       deepLink: resolveSportDeepLink('biegatak', str(raw.deepLink)),
       distanceKm: raw.distanceKm !== undefined ? num(raw.distanceKm) : undefined,
@@ -568,22 +590,51 @@ function parseCruxlabState(
   }
 
   const activePlan = isRecord(state.activePlan) ? state.activePlan : null;
+  const planMeta = isRecord(activePlan?.orchestratedMeta) ? activePlan.orchestratedMeta : {};
   const weeks = Array.isArray(activePlan?.weeks) ? activePlan.weeks : [];
   weeks.forEach((week, wIdx) => {
     if (!isRecord(week) || !Array.isArray(week.sessions)) return;
     week.sessions.forEach((raw, sIdx) => {
       if (!isRecord(raw)) return;
       if (str(raw.status).toLowerCase() === 'cancelled') return;
-      const date = normalizeIsoDate(raw.date || raw.scheduledDate);
+      const meta = isRecord(raw.orchestratedMeta) ? raw.orchestratedMeta : planMeta;
+      const date = resolveCruxlabSessionDate(week, raw, meta);
       if (!date) return;
-      const meta = isRecord(raw.orchestratedMeta) ? raw.orchestratedMeta : {};
       const startTime = str(raw.startTime || meta.startTime, '18:30');
       const slot = inferSlotFromTime(startTime, raw.slot || meta.slot);
-      const durationMin = Math.max(20, num(raw.durationMin ?? raw.duration_min, 65));
-      const rpe = num(raw.rpe, 6);
-      const category = str(raw.category || raw.type || raw.focus, 'bouldering');
+      const durationMin = Math.max(
+        20,
+        num(raw.targetDurationMin ?? raw.durationMin ?? raw.duration_min, 65),
+      );
+      const rpe = num(raw.targetRpe ?? raw.rpe, 6);
+      const category = str(raw.discipline || raw.category || raw.type || raw.focus, 'bouldering');
       const intensity = normalizeIntensity(raw.intensity, rpe);
-      const systemLoad = estimateSystemLoad('cruxlab', durationMin, intensity, category);
+      const estSrpe = num(raw.estimatedSrpe, 0);
+      const estFinger = num(raw.estimatedFingerLoad, 0);
+      const systemLoad = estimateSystemLoad(
+        'cruxlab',
+        durationMin,
+        intensity,
+        category,
+        estSrpe > 0 ? estSrpe : undefined,
+      );
+      if (estFinger > 0) {
+        systemLoad.tendon_pulley = Math.round(estFinger);
+      }
+
+      const exercises = Array.isArray(raw.exercises)
+        ? raw.exercises.map((e) => (typeof e === 'string' ? e : str((e as Record<string, unknown>)?.name)))
+        : Array.isArray(raw.blocks)
+          ? raw.blocks
+              .map((b) =>
+                typeof b === 'string'
+                  ? b
+                  : isRecord(b)
+                    ? str(b.name || b.title || b.focus)
+                    : '',
+              )
+              .filter(Boolean)
+          : undefined;
 
       const mergedMeta: Record<string, unknown> = { ...raw, ...meta };
       sessionsOut.push({
@@ -601,14 +652,12 @@ function parseCruxlabState(
         rpe,
         systemLoad,
         rationale: str(
-          raw.rationale || meta.rationale || raw.notes,
+          meta.rationale || raw.rationale || raw.focus || raw.notes,
           'CruxLab planned session.',
         ),
         priorityTier: (str(raw.priorityTier || meta.priorityTier, 'maintenance') as PriorityTier),
         deepLink: resolveSportDeepLink('cruxlab', str(raw.deepLink)),
-        exercises: Array.isArray(raw.exercises)
-          ? raw.exercises.map((e) => (typeof e === 'string' ? e : str((e as Record<string, unknown>)?.name)))
-          : undefined,
+        exercises: exercises && exercises.length > 0 ? exercises : undefined,
         origin: resolveOrigin(mergedMeta),
         orchestratedBy: str(meta.orchestratedBy || raw.orchestratedBy, 'mcp'),
         ownership: str(meta.ownership || raw.ownership, 'coach'),
@@ -623,21 +672,27 @@ function parseCruxlabState(
     state.sessionLogs.forEach((log, idx) => {
       if (!isRecord(log)) return;
       const localDate =
-        normalizeIsoDate(log.localDate || log.date || log.plannedDate || log.occurredAt) ??
+        normalizeIsoDate(log.localDate || log.date || log.plannedDate || log.loggedAt || log.occurredAt) ??
         '';
       if (!localDate) return;
-      const durationMin = Math.max(15, num(log.durationMin ?? log.duration, 60));
+      const durationMin = Math.max(
+        15,
+        num(log.durationMin ?? log.durationMinutes ?? log.duration, 60),
+      );
       const rpe = log.rpe !== undefined ? num(log.rpe) : undefined;
       logsOut.push({
         id: str(log.id, `cruxlab-log-${localDate}-${idx}`),
         sourceApp: 'cruxlab',
-        occurredAt: str(log.occurredAt || log.createdAt, `${localDate}T18:30:00Z`),
+        occurredAt: str(log.occurredAt || log.loggedAt || log.createdAt, `${localDate}T18:30:00Z`),
         localDate,
         durationMin,
-        modality: str(log.modality || log.type || log.category, 'climbing'),
+        modality: str(log.modality || log.discipline || log.type || log.category, 'climbing'),
         rpe,
-        loadScore: num(log.loadScore, Math.round(durationMin * ((rpe ?? 6) / 6))),
-        fingerLoad: log.fingerLoad !== undefined ? num(log.fingerLoad) : undefined,
+        loadScore: num(log.loadScore ?? log.srpe, Math.round(durationMin * ((rpe ?? 6) / 6))),
+        fingerLoad:
+          log.fingerLoad !== undefined || log.fingerLoadIndex !== undefined
+            ? num(log.fingerLoad ?? log.fingerLoadIndex)
+            : undefined,
         summary: str(log.summary || log.notes || log.title) || undefined,
         plannedDate: normalizeIsoDate(log.plannedDate) ?? undefined,
         completionSource: str(log.completionSource) || undefined,
@@ -658,8 +713,14 @@ function parseCruxlabState(
         skinCondition: r.skinCondition !== undefined ? num(r.skinCondition) : undefined,
         energy: r.energy !== undefined ? num(r.energy) : undefined,
         soreness: r.soreness !== undefined ? num(r.soreness) : undefined,
-        sleepQuality: r.sleepQuality !== undefined ? num(r.sleepQuality) : undefined,
-        overallReadiness: r.overallReadiness !== undefined ? num(r.overallReadiness) : undefined,
+        sleepQuality:
+          r.sleepQuality !== undefined || r.sleep !== undefined
+            ? num(r.sleepQuality ?? r.sleep)
+            : undefined,
+        overallReadiness:
+          r.overallReadiness !== undefined || r.score !== undefined
+            ? num(r.overallReadiness ?? r.score)
+            : undefined,
         notes: str(r.notes) || undefined,
       });
     });
@@ -729,8 +790,8 @@ function parseFieldworkState(
     if (!date) return;
     const startTime = str(raw.startTime, '18:00');
     const slot = inferSlotFromTime(startTime, raw.slot);
-    const durationMin = Math.max(15, num(raw.durationMin ?? raw.duration_min, 45));
-    const rpe = num(raw.rpe, 6);
+    const durationMin = Math.max(15, num(raw.durationMin ?? raw.duration_min ?? raw.minutes, 45));
+    const rpe = num(raw.targetRpe ?? raw.rpe, 6);
     const planId = str(raw.planId || raw.fieldworkPlanId, 'run');
     const category = str(
       raw.category || raw.modality,
@@ -753,7 +814,7 @@ function parseFieldworkState(
       intensity,
       rpe,
       systemLoad,
-      rationale: str(raw.rationale || raw.notes, 'Fieldwork orchestrated strength session.'),
+      rationale: str(raw.rationale || raw.focus || raw.notes, 'Fieldwork orchestrated strength session.'),
       priorityTier: (str(raw.priorityTier, 'secondary_build') as PriorityTier),
       deepLink: resolveSportDeepLink('fieldwork', str(raw.deepLink)),
       fieldworkPlanId: planId,
@@ -816,7 +877,13 @@ function parseFieldworkState(
       if (!isRecord(log)) return;
       const localDate = normalizeIsoDate(log.date || log.localDate || log.occurredAt);
       if (!localDate) return;
-      const durationMin = Math.max(15, num(log.durationMin ?? log.duration, 45));
+      const durationMin = Math.max(
+        15,
+        num(
+          log.durationMin ?? log.duration ?? log.minutes,
+          log.seconds !== undefined ? Math.round(num(log.seconds) / 60) : 45,
+        ),
+      );
       const rpe = log.rpe !== undefined ? num(log.rpe) : undefined;
       logsOut.push({
         id: str(log.id, `fieldwork-log-${localDate}-${idx}`),
