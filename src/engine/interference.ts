@@ -5,7 +5,11 @@ import type {
   TimeSlot,
 } from '../types/sztab.ts';
 
-import { SLOT_DEFAULT_TIME } from './slotScheduler.ts';
+const SLOT_DEFAULT_TIME: Record<TimeSlot, string> = {
+  lunch: '12:30',
+  evening: '18:30',
+  anytime: '09:00',
+};
 
 export function parseSessionTimestamp(session: SztabSession): number {
   const time = session.startTime || SLOT_DEFAULT_TIME[session.slot] || '08:00';

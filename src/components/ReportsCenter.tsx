@@ -12,12 +12,18 @@ import {
   Printer,
   ShieldCheck,
 } from 'lucide-react';
-import type { ComplianceAuditReport, SztabSession } from '../types/sztab';
+import type {
+  AdherenceWindowMetrics,
+  ComplianceAuditReport,
+  SztabSession,
+} from '../types/sztab';
 import { SPORT_IDS, SPORT_META, SYSTEM_KEYS, SYSTEM_META } from './sportMeta';
 
 interface ReportsCenterProps {
   report: ComplianceAuditReport;
   sessions: SztabSession[];
+  adherence7d?: AdherenceWindowMetrics;
+  adherence14d?: AdherenceWindowMetrics;
   onExportMarkdown: () => string;
   onExportIcs: () => string;
   onExportJson: () => string;
@@ -40,6 +46,8 @@ function downloadTextFile(filename: string, content: string, mime: string) {
 export function ReportsCenter({
   report,
   sessions,
+  adherence7d,
+  adherence14d,
   onExportMarkdown,
   onExportIcs,
   onExportJson,
@@ -147,6 +155,29 @@ export function ReportsCenter({
             );
           })}
         </div>
+
+        {/* Plan vs Actual Adherence Audit */}
+        {adherence7d && adherence14d && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {[adherence7d, adherence14d].map((win) => (
+              <div
+                key={win.days}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3.5 text-xs space-y-1"
+              >
+                <div className="flex items-center justify-between font-semibold">
+                  <span>{win.days}-Day Plan vs Actual</span>
+                  <span className="font-mono-num text-emerald-600 dark:text-emerald-400">
+                    {win.completionRatePct}% ({win.completedCount}/{win.plannedCount})
+                  </span>
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Actual {win.actualMinutes}m vs Planned {win.plannedMinutes}m ({win.volumeDriftPct >= 0 ? '+' : ''}
+                  {win.volumeDriftPct}% drift) · {win.missedCount} missed · {win.unplannedCount} unplanned
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* RED-S & ACWR Notes */}
         {report.redsNotes.length > 0 && (

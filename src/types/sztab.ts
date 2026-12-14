@@ -1,5 +1,7 @@
 export type SportId = 'biegatak' | 'fieldwork' | 'cruxlab';
 
+export type DashboardTab = 'overview' | 'calendar' | 'telemetry' | 'intel' | 'reports';
+
 export type TrainingTrackId =
   | 'running'
   | 'fingerboard'
@@ -9,19 +11,6 @@ export type TrainingTrackId =
   | 'calisthenics'
   | 'handstands'
   | 'mobility';
-
-export interface TrainingTrackConfig {
-  trackId: TrainingTrackId;
-  sport: SportId;
-  enabled: boolean;
-  rank: number;
-  targetSessionsPerWeek: number;
-  maxHoursPerWeek: number;
-  fieldworkPlanId?: 'run' | 'climb' | 'cali' | 'hands';
-  fieldworkClimbFocus?: 'full' | 'fingers';
-}
-
-export type AcceptanceStatus = 'pending' | 'accepted' | 'rejected' | 'active';
 
 export type PriorityTier =
   | 'primary_peak'
@@ -60,6 +49,8 @@ export interface IntervalsWorkoutStep {
   description: string;
 }
 
+export type SessionOrigin = 'coach' | 'sync' | 'athlete' | 'prior_plan';
+
 export interface SztabSession {
   id: string;
   sport: SportId;
@@ -79,7 +70,7 @@ export interface SztabSession {
   distanceKm?: number;
   targetPace?: string;
   targetHrZone?: string;
-  orchestratedBy?: 'sztab';
+  orchestratedBy?: string;
   intervalsSteps?: IntervalsWorkoutStep[];
   exercises?: string[];
   exerciseIds?: string[];
@@ -91,15 +82,43 @@ export interface SztabSession {
   fieldworkEquipmentRationale?: string;
   fieldworkBlocks?: unknown[];
   trackId?: TrainingTrackId;
-  lockedByInstruction?: boolean;
-  proposalId?: string;
-  acceptanceStatus?: AcceptanceStatus;
-  decidedAt?: string;
-  harnessUsed?: string;
-  gcalEventId?: string;
   syncStatus: 'draft' | 'staged' | 'synced' | 'modified';
   completed?: boolean;
   actualTss?: number;
+}
+
+export interface CompletedWorkoutLog {
+  id: string;
+  sourceApp: SportId;
+  externalEventId?: string;
+  occurredAt: string;
+  localDate: string; // YYYY-MM-DD
+  durationMin: number;
+  modality: string;
+  rpe?: number;
+  loadScore: number;
+  lowerBodyLoad?: number;
+  upperBodyLoad?: number;
+  fingerLoad?: number;
+  cardioLoad?: number;
+  distanceKm?: number;
+  elevationGainM?: number;
+  soreness?: Record<string, number>;
+  summary?: string;
+  plannedDate?: string;
+  completionSource?: string;
+  matchedSessionId?: string;
+}
+
+export interface UnifiedSession extends SztabSession {
+  origin: SessionOrigin;
+  orchestratedBy?: string;
+  ownership?: 'coach' | 'athlete' | 'sync' | string;
+  completed: boolean;
+  actualSession?: CompletedWorkoutLog;
+  sourceApp: SportId;
+  weekIndex?: number;
+  status?: 'planned' | 'completed' | 'cancelled' | 'rest';
 }
 
 export interface SportDirective {
@@ -113,9 +132,9 @@ export interface SportDirective {
 
 export interface DayAvailability {
   date: string; // YYYY-MM-DD
-  lunch: boolean; // Mon-Fri 45-60m window (12:00-13:30)
-  evening: boolean; // Mon-Fri after 18:00
-  anytime: boolean; // Sat/Sun & Irish Bank Holidays (flexible all day)
+  lunch: boolean;
+  evening: boolean;
+  anytime: boolean;
   isIrishBankHoliday?: boolean;
   holidayName?: string;
   maxHours: number;
@@ -129,12 +148,11 @@ export interface TargetEvent {
   priority: 'A' | 'B' | 'C';
 }
 
-export type AiProviderMode = 'local' | 'deepseek' | 'gemini' | 'live_biegatak';
+export type AiProviderMode = 'local' | 'deepseek' | 'gemini';
 
 export interface OrchestrationConfig {
   weekStartIso: string; // Monday YYYY-MM-DD
   sportDirectives: Record<SportId, SportDirective>;
-  orderedTracks?: TrainingTrackConfig[];
   fieldworkSubFocus: FieldworkSubFocus;
   doubleDayAllowed: boolean;
   maxSessionsPerDay?: 1 | 2 | 3;
@@ -142,9 +160,6 @@ export interface OrchestrationConfig {
   targetEvents: TargetEvent[];
   aiProvider: AiProviderMode;
   aiModel: string;
-  directorPrompt?: string;
-  gcalSyncEnabled: boolean;
-  gcalCalendarId?: string;
 }
 
 export interface CausalEdge {
@@ -173,45 +188,13 @@ export interface DailyLoadPoint {
   systems: SystemLoadBreakdown;
 }
 
-export interface NegotiationTurn {
-  id: string;
-  round: number;
-  speaker: 'director' | SportId;
-  speakerLabel: string;
-  stance: 'propose' | 'challenge' | 'concede' | 'approve' | 'veto';
-  message: string;
-  affectedSessionIds?: string[];
-  timestamp: string;
-}
-
-export interface PlanDiffItem {
-  sessionId: string;
-  action: 'added' | 'removed' | 'moved' | 'modified' | 'unchanged';
-  before?: Partial<SztabSession>;
-  after?: Partial<SztabSession>;
-  reason: string;
-}
-
 export interface CalendarBusyBlock {
   id: string;
   date: string; // YYYY-MM-DD
   startTime: string; // HH:mm
   endTime: string; // HH:mm
   summary: string;
-  source: 'gcal_primary' | 'gcal_sztab' | 'manual';
-}
-
-export interface LifeHappenedEvent {
-  type:
-    | 'missed_session'
-    | 'high_fatigue'
-    | 'illness_recovery'
-    | 'travel_crunch'
-    | 'gcal_conflict';
-  date: string;
-  affectedSessionId?: string;
-  severity: 'mild' | 'moderate' | 'severe';
-  notes?: string;
+  source: 'manual';
 }
 
 export interface WhatIfScenario {
@@ -260,139 +243,12 @@ export interface ComplianceAuditReport {
   overallVerdict: string;
 }
 
-export interface GCalSyncDiff {
-  toCreate: SztabSession[];
-  toUpdate: SztabSession[];
-  toDeleteIds: string[];
-  conflicts: Array<{ session: SztabSession; busyBlock: CalendarBusyBlock }>;
-}
-
 export interface CloudSyncStatus {
   signedIn: boolean;
   userEmail?: string;
   mode: 'cloud' | 'demo_snapshot';
   lastSyncedAt?: string;
   error?: string;
-}
-
-export type DirectorMemorySource =
-  | 'athlete'
-  | 'director'
-  | 'biegatak'
-  | 'fieldwork'
-  | 'cruxlab';
-
-export type DirectorMemoryCategory =
-  | 'injury'
-  | 'preference'
-  | 'physiology'
-  | 'schedule'
-  | 'equipment'
-  | 'goal'
-  | 'coach_note';
-
-export interface DirectorMemoryItem {
-  id: string;
-  source: DirectorMemorySource;
-  category: DirectorMemoryCategory;
-  fact: string;
-  pinned?: boolean;
-  createdAt: string;
-  updatedAt: string;
-  externalKey?: string;
-}
-
-export interface PendingMemoryCandidate {
-  id: string;
-  source: DirectorMemorySource;
-  category: DirectorMemoryCategory;
-  fact: string;
-  createdAt: string;
-}
-
-export interface SlotDirective {
-  id: string;
-  trackId: TrainingTrackId;
-  sport: SportId;
-  rank: number;
-  date: string;
-  slot: TimeSlot;
-  startTime: string;
-  durationMin: number;
-  priorityTier: PriorityTier;
-  fieldworkPlanId?: 'run' | 'climb' | 'cali' | 'hands';
-  fieldworkClimbFocus?: 'full' | 'fingers';
-  capLowerEccentric?: boolean;
-  suppressFingerboard?: boolean;
-  sessionCategoryHint?: string;
-  intensityHint?: 'low' | 'moderate' | 'high';
-  lockedByInstruction?: boolean;
-  forceBodyweight?: boolean;
-  rationale: string;
-}
-
-export interface SztabAcceptanceLedgerEntry {
-  sessionId: string;
-  proposalId: string;
-  sport: SportId;
-  date: string;
-  status: 'pending' | 'accepted' | 'rejected';
-  decidedAt: string;
-}
-
-export type SztabAcceptanceLedger = Record<string, SztabAcceptanceLedgerEntry>;
-
-export interface SharedCalendarSession {
-  id: string;
-  proposalId?: string;
-  sport: SportId;
-  trackId?: TrainingTrackId;
-  date: string;
-  slot?: TimeSlot;
-  startTime?: string;
-  durationMin: number;
-  title: string;
-  focusLabel?: string;
-  intensity?: string;
-  specSummary?: string;
-  orchestratedBy?: 'sztab';
-  acceptanceStatus: AcceptanceStatus;
-  status?: AcceptanceStatus;
-  completed?: boolean;
-  deepLink: string;
-}
-
-export interface SharedCalendarSnapshot {
-  updatedAt: string;
-  weekStartIso: string;
-  proposalId?: string;
-  sessions: SharedCalendarSession[];
-}
-
-export interface SharedConfirmedMemory {
-  id: string;
-  source: string;
-  category: string;
-  fact: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface OrchestrationProposal {
-  proposalId?: string;
-  proposedSessions: SztabSession[];
-  negotiationTrace: NegotiationTurn[];
-  diff: PlanDiffItem[];
-  edges: CausalEdge[];
-  summary: string;
-  generatedAt: string;
-  modeUsed: AiProviderMode;
-  aiUsed: boolean;
-  aiModelUsed?: string;
-  aiLatencyMs?: number;
-  aiFallbackReason?: string;
-  extractedMemories?: DirectorMemoryItem[];
-  appliedMemoriesAndRules?: Array<{ source: 'revision' | 'instruction' | 'memory'; label: string }>;
 }
 
 export interface IntervalsPlannedEvent {
@@ -417,26 +273,144 @@ export interface IntervalsPlannedEvent {
   }>;
 }
 
-export interface SztabPersistedState {
-  version: number;
+export interface ReadinessCheckIn {
+  id: string;
+  sourceApp: SportId;
+  date: string;
+  fingerStiffness?: number;
+  skinCondition?: number;
+  energy?: number;
+  soreness?: number;
+  sleepQuality?: number;
+  overallReadiness?: number;
+  notes?: string;
+}
+
+export interface CoachPeerNote {
+  id: string;
+  fromApp: SportId;
+  toApp: SportId | string;
+  category: string;
+  priority: 'high' | 'medium' | 'low';
+  message: string;
+  context?: Record<string, unknown>;
+  createdAt: string;
+  expiresAt?: string | null;
+  acknowledgedAt?: string | null;
+  acknowledgedByApp?: string | null;
+}
+
+export interface AppMemoryEntry {
+  id: string;
+  sourceApp: SportId;
+  category: string;
+  fact: string;
+  pinned?: boolean;
+  createdAt: string;
+}
+
+export interface AppGoalSummary {
+  sourceApp: SportId;
+  title: string;
+  targetDate?: string;
+  details?: string;
+}
+
+export interface StandingRuleSummary {
+  id: string;
+  sourceApp: SportId;
+  rule: string;
+  active?: boolean;
+}
+
+export interface CoachIntelSnapshot {
+  peerNotes: CoachPeerNote[];
+  standingRules: StandingRuleSummary[];
+  goals: AppGoalSummary[];
+  memories: AppMemoryEntry[];
+  athleteName?: string;
+  lastUpdatedAt?: string;
+}
+
+export type InsightSeverity = 'critical' | 'warning' | 'info' | 'positive';
+export type InsightCategory = 'risk' | 'watch' | 'synergy' | 'adherence' | 'readiness';
+
+export interface ActiveInsightCard {
+  id: string;
+  category: InsightCategory;
+  severity: InsightSeverity;
+  title: string;
+  detail: string;
+  recommendation?: string;
+  relatedSports: SportId[];
+}
+
+export interface AdherenceWindowMetrics {
+  days: 7 | 14;
+  plannedCount: number;
+  completedCount: number;
+  missedCount: number;
+  unplannedCount: number;
+  completionRatePct: number;
+  plannedMinutes: number;
+  actualMinutes: number;
+  volumeDriftPct: number;
+  plannedTss: number;
+  actualTss: number;
+  rpeDrift: number | null;
+}
+
+export interface ReadinessSummary {
+  latestDate?: string;
+  status: 'optimal' | 'caution' | 'fatigued' | 'unknown';
+  fingerStiffnessAvg?: number;
+  skinConditionAvg?: number;
+  sorenessAvg?: number;
+  energyAvg?: number;
+  notes: string[];
+}
+
+export interface ActiveAnalysisReport {
+  generatedAt: string;
+  weekStartIso: string;
+  adherence7d: AdherenceWindowMetrics;
+  adherence14d: AdherenceWindowMetrics;
+  insights: ActiveInsightCard[];
+  readiness: ReadinessSummary;
+  complianceReport: ComplianceAuditReport;
+  edges: CausalEdge[];
+  forecast: DailyLoadPoint[];
+  systemTotals: SystemLoadBreakdown;
+  mcpContextBrief: string;
+}
+
+export interface AnalystMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  providerUsed?: 'local' | 'gemini' | 'deepseek';
+  modelUsed?: string;
+}
+
+export interface SztabDashboardPrefs {
+  aiProvider: AiProviderMode;
+  aiModel: string;
+  localGeminiKey?: string;
+  localDeepseekKey?: string;
+}
+
+export interface ReadOnlyLiveSnapshot {
+  weekStartIso: string;
   config: OrchestrationConfig;
-  sessions: SztabSession[];
-  stagedProposal: OrchestrationProposal | null;
-  activeProposalId?: string;
-  acceptanceLedger?: SztabAcceptanceLedger;
-  busyBlocks: CalendarBusyBlock[];
+  sessions: UnifiedSession[];
+  completedLogs: CompletedWorkoutLog[];
+  readinessLogs: ReadinessCheckIn[];
   historicalLoad: DailyLoadPoint[];
-  directorMemories?: DirectorMemoryItem[];
-  pendingMemoryCandidates?: PendingMemoryCandidate[];
-  deletedMemoryIds?: Record<string, number>;
-  lastApprovedAt?: string;
-  updatedAt?: string;
-  gcalLastSyncAt?: string;
-  localApiKeys?: {
-    deepseek?: string;
-    gemini?: string;
-    gcalClientId?: string;
-    intervalsApiKey?: string;
-    intervalsAthleteId?: string;
-  };
+  intel: CoachIntelSnapshot;
+  biegatakOverview?: Record<string, unknown> | null;
+  intervalsEvents: IntervalsPlannedEvent[];
+  hydratedSecrets: { deepseek?: string; gemini?: string };
+  cloudStatus: CloudSyncStatus;
+  syncMeta?: Partial<Record<SportId, { updatedAt?: string; revision?: number; source?: string }>>;
 }

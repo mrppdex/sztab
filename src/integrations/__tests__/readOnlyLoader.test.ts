@@ -1,0 +1,251 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  loadReadOnlyLiveSnapshot,
+  normalizeNoteContext,
+} from '../readOnlyLoader.ts';
+import { parseTabFromHash } from '../../App.tsx';
+
+describe('readOnlyLoader & strict read-only guarantees', () => {
+  it('makes ZERO network requests when signed out (getCloudIdentityUser === null)', async () => {
+    const fetchMock = vi.fn();
+    const snapshot = await loadReadOnlyLiveSnapshot({
+      weekStartIso: '2026-12-07',
+      getUserFn: async () => null,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(snapshot.cloudStatus.signedIn).toBe(false);
+    expect(snapshot.cloudStatus.mode).toBe('demo_snapshot');
+    expect(snapshot.sessions.length).toBeGreaterThan(0);
+  });
+
+  it('performs strictly GET requests, writes zero sibling localStorage keys, and hydrates MCP schemas', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const setItemSpy = vi.fn();
+    const originalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: () => null,
+        setItem: setItemSpy,
+        removeItem: vi.fn(),
+        clear: vi.fn(),
+        key: () => null,
+        length: 0,
+      },
+    });
+
+    const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ url, method });
+
+      if (url === '/api/sync/state/biegatak') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              profile: {
+                athleteName: 'Pawel',
+                goals: [{ name: 'Sub-1:28 HM', date: '2026-12-20' }],
+                standingRules: ['Lunch runs 45-60m'],
+              },
+              memories: [{ id: 'bm1', category: 'schedule', fact: 'Prefers Tue/Thu quality' }],
+              coachStore: {
+                orchestratedPlan: {
+                  sessions: [
+                    {
+                      id: 'bt-1',
+                      date: '2026-12-08',
+                      startTime: '12:30',
+                      durationMin: 55,
+                      title: 'Threshold 20m',
+                      category: 'threshold',
+                      intensity: 'high',
+                      orchestratedBy: 'mcp',
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === '/api/sync/state/cruxlab') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              activeGoal: { title: 'V6 Boulder', targetDate: '2026-12-28' },
+              coachMemories: [{ id: 'cm1', category: 'injury', fact: 'Left A2 pulley watch' }],
+              activePlan: {
+                weeks: [
+                  {
+                    sessions: [
+                      {
+                        id: 'cl-1',
+                        date: '2026-12-07',
+                        title: 'ARC Endurance',
+                        durationMin: 60,
+                        orchestratedMeta: { orchestratedBy: 'mcp', ownership: 'coach' },
+                      },
+                    ],
+                  },
+                ],
+              },
+              sessionLogs: [
+                {
+                  id: 'cl-log-1',
+                  localDate: '2026-12-07',
+                  durationMin: 62,
+                  modality: 'endurance_arc',
+                  rpe: 5,
+                },
+              ],
+              readinessLogs: [{ id: 'cr-1', date: '2026-12-08', fingerStiffness: 2, skinCondition: 4 }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === '/api/sync/state/fieldwork') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              adaptive: {
+                mesocycle: { goal: 'Runner Durability' },
+                orchestratedSchedule: [
+                  { date: '2026-12-07', isRest: true },
+                  { date: '2026-12-08', status: 'cancelled', title: 'Cancelled' },
+                  {
+                    date: '2026-12-09',
+                    sessions: [
+                      { id: 'fw-1', title: 'Lower Power', durationMin: 45, planId: 'run' },
+                    ],
+                  },
+                ],
+                sessions: [],
+                checkIns: [{ id: 'fc-1', date: '2026-12-08', energy: 4, soreness: 2 }],
+                coachMemories: [],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === '/api/coach/load?days=30') {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'syn-1',
+                source_app: 'biegatak',
+                external_event_id: 'i900101',
+                local_date: '2026-12-06',
+                duration_min: 40,
+                load_score: 40,
+                modality: 'easy_run',
+              },
+              {
+                id: 'real-1',
+                source_app: 'biegatak',
+                external_event_id: 'act-999',
+                local_date: '2026-12-08',
+                duration_min: 55,
+                load_score: 78,
+                modality: 'threshold',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === '/api/coach/notes?include_acknowledged=true') {
+        return new Response(
+          JSON.stringify({
+            notes: [
+              {
+                id: 'n1',
+                from_app: 'biegatak',
+                to_app: 'fieldwork',
+                category: 'volume_adjustment',
+                priority: 'high',
+                message: 'Keep Tuesday heavy',
+                context_json: '{"day":"Tue"}',
+              },
+              {
+                id: 'n2',
+                from_app: 'cruxlab',
+                to_app: 'biegatak',
+                category: 'fatigue_warning',
+                priority: 'low',
+                message: 'Pulley OK',
+                context: { pulley: 'ok' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === '/biegatak-api/api/overview') {
+        return new Response('unreachable', { status: 502 });
+      }
+
+      if (url === '/api/sync/secrets?mode=decrypt') {
+        return new Response(
+          JSON.stringify({ secrets: { gemini_api_key: 'gem-secret' } }),
+          { status: 200 },
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    };
+
+    try {
+      const snapshot = await loadReadOnlyLiveSnapshot({
+        weekStartIso: '2026-12-07',
+        getUserFn: async () => ({ id: 'u1', email: 'pawel@example.com' }),
+        fetchImpl: mockFetch as unknown as typeof fetch,
+      });
+
+      // 1. Strictly GET-only
+      expect(calls.length).toBe(7);
+      expect(calls.every((c) => c.method === 'GET')).toBe(true);
+
+      // 2. Zero sibling localStorage writes
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // 3. Accurate MCP schema hydration & tombstones & synthetic exclusion
+      expect(snapshot.sessions.map((s) => s.id)).toEqual(['bt-1', 'cl-1', 'fw-1']);
+      expect(snapshot.sessions.find((s) => s.id === 'bt-1')?.completed).toBe(true);
+      expect(snapshot.sessions.find((s) => s.id === 'cl-1')?.completed).toBe(true);
+      expect(snapshot.completedLogs.some((l) => l.externalEventId === 'i900101')).toBe(false);
+
+      // 4. context + context_json normalization
+      expect(snapshot.intel.peerNotes[0].context).toEqual({ day: 'Tue' });
+      expect(snapshot.intel.peerNotes[1].context).toEqual({ pulley: 'ok' });
+      expect(normalizeNoteContext({ context_json: '{"a":1}' })).toEqual({ a: 1 });
+      expect(snapshot.hydratedSecrets.gemini).toBe('gem-secret');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalStorage,
+      });
+    }
+  });
+
+  it('maps backward-compat hash aliases accurately', () => {
+    expect(parseTabFromHash('#overview')).toBe('overview');
+    expect(parseTabFromHash('#command')).toBe('overview');
+    expect(parseTabFromHash('#roundtable')).toBe('overview');
+    expect(parseTabFromHash('#memory')).toBe('intel');
+    expect(parseTabFromHash('#calendar')).toBe('calendar');
+    expect(parseTabFromHash('#telemetry')).toBe('telemetry');
+    expect(parseTabFromHash('#reports')).toBe('reports');
+  });
+});

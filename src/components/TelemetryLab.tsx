@@ -39,7 +39,6 @@ interface TelemetryLabProps {
   selectedScenarioId: string;
   whatIfComparison: WhatIfComparison | null;
   onSelectScenario: (scenarioId: string) => void;
-  onApplyScenario?: (scenario: WhatIfScenario) => void;
 }
 
 export function TelemetryLab({
@@ -51,7 +50,6 @@ export function TelemetryLab({
   selectedScenarioId,
   whatIfComparison,
   onSelectScenario,
-  onApplyScenario,
 }: TelemetryLabProps) {
   const [chartMode, setChartMode] = useState<'pmc' | 'systems'>('pmc');
   const [hoveredLink, setHoveredLink] = useState<string | null>(null);
@@ -143,8 +141,6 @@ export function TelemetryLab({
     }
     return cells;
   }, [sessions, edges]);
-
-  const selectedScenario = scenarios.find((s) => s.id === selectedScenarioId) ?? scenarios[0];
 
   return (
     <div className="space-y-6">
@@ -422,19 +418,9 @@ export function TelemetryLab({
               </h3>
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Simulate priority shifts or double-day changes before committing.
+              Read-only simulation of priority shifts or double-day changes.
             </p>
           </div>
-
-          {selectedScenario && onApplyScenario && (
-            <button
-              type="button"
-              onClick={() => onApplyScenario(selectedScenario)}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer self-start"
-            >
-              Apply &ldquo;{selectedScenario.label}&rdquo; to Command Deck
-            </button>
-          )}
         </div>
 
         <div className="flex flex-wrap gap-2">
