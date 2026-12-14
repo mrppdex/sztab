@@ -90,6 +90,34 @@ export function resolveSportDeepLink(sport: SportId, rawDeepLink?: string): stri
 
 export const SPORT_IDS: SportId[] = ['biegatak', 'fieldwork', 'cruxlab'];
 
+const FALLBACK_SPORT_THEME: SportTheme = {
+  id: 'biegatak',
+  name: 'Cross-Program',
+  shortName: 'Staff',
+  discipline: 'Multi-Sport',
+  accentVar: 'var(--accent-command)',
+  softVar: 'var(--bg-surface-muted)',
+  borderVar: 'var(--border-subtle)',
+  badgeClass:
+    'text-slate-700 dark:text-slate-300 bg-slate-500/12 border-slate-500/35',
+  dotClass: 'bg-slate-500',
+  ringClass: 'ring-slate-500/40',
+  hexLight: '#64748b',
+  hexDark: '#94a3b8',
+  defaultDeepLink: '/sztab/dist/index.html',
+};
+
+export function isSportId(value: unknown): value is SportId {
+  return value === 'biegatak' || value === 'fieldwork' || value === 'cruxlab';
+}
+
+export function getSportMeta(sport: string | undefined | null): SportTheme {
+  if (isSportId(sport)) {
+    return SPORT_META[sport];
+  }
+  return FALLBACK_SPORT_THEME;
+}
+
 export const TIER_LABELS: Record<PriorityTier, { label: string; short: string; desc: string }> = {
   primary_peak: {
     label: 'Primary Peak',

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildMcpContextBrief, runActiveAnalysis } from '../activeAnalysis.ts';
 import { askReadOnlyAnalyst, buildLocalAnalystReply } from '../aiAnalyst.ts';
+import { getSportMeta } from '../../components/sportMeta.ts';
 import { createDemoSnapshot } from '../../integrations/readOnlyLoader.ts';
 
 describe('activeAnalysis engine', () => {
@@ -32,6 +33,26 @@ describe('activeAnalysis engine', () => {
     const analysis = runActiveAnalysis(demo, '2026-12-10');
     expect(analysis.readiness.status).toBe('fatigued');
     expect(analysis.insights.some((i) => i.category === 'readiness')).toBe(true);
+  });
+
+  it('filters legacy non-sport peer note origins safely without crashing badgeClass lookup', () => {
+    const demo = createDemoSnapshot('2026-12-07');
+    demo.intel.peerNotes = [
+      {
+        id: 'legacy-sztab-note',
+        fromApp: 'sztab',
+        toApp: 'biegatak',
+        category: 'goal_alignment',
+        priority: 'high',
+        message: 'Legacy orchestrator note from prior plan.',
+        createdAt: '2026-12-08T10:00:00Z',
+      },
+    ];
+    const analysis = runActiveAnalysis(demo, '2026-12-10');
+    const noteInsight = analysis.insights.find((i) => i.id === 'insight-note-legacy-sztab-note');
+    expect(noteInsight).toBeDefined();
+    expect(noteInsight?.relatedSports).toEqual(['biegatak']);
+    expect(getSportMeta('sztab').badgeClass).toContain('border');
   });
 });
 

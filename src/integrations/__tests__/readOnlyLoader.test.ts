@@ -213,9 +213,10 @@ describe('readOnlyLoader & strict read-only guarantees', () => {
         fetchImpl: mockFetch as unknown as typeof fetch,
       });
 
-      // 1. Strictly GET-only
-      expect(calls.length).toBe(7);
+      // 1. Strictly GET-only (6 calls; skips /biegatak-api/api/overview when no token)
+      expect(calls.length).toBe(6);
       expect(calls.every((c) => c.method === 'GET')).toBe(true);
+      expect(calls.some((c) => c.url === '/biegatak-api/api/overview')).toBe(false);
 
       // 2. Zero sibling localStorage writes
       expect(setItemSpy).not.toHaveBeenCalled();
@@ -237,6 +238,37 @@ describe('readOnlyLoader & strict read-only guarantees', () => {
         value: originalStorage,
       });
     }
+  });
+
+  it('calls /biegatak-api/api/overview with Bearer token when biegatak_backend_token exists', async () => {
+    const overviewHeaders: Array<Record<string, string> | undefined> = [];
+    const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/sync/secrets?mode=decrypt') {
+        return new Response(
+          JSON.stringify({ secrets: { biegatak_backend_token: 'bt-secret-123' } }),
+          { status: 200 },
+        );
+      }
+      if (url === '/biegatak-api/api/overview') {
+        overviewHeaders.push(init?.headers as Record<string, string> | undefined);
+        return new Response(
+          JSON.stringify({ events: [{ id: 'ev-1', start_date_local: '2026-12-09', name: 'Tempo' }] }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const snapshot = await loadReadOnlyLiveSnapshot({
+      weekStartIso: '2026-12-07',
+      getUserFn: async () => ({ id: 'u1', email: 'pawel@example.com' }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    expect(overviewHeaders.length).toBe(1);
+    expect(overviewHeaders[0]?.Authorization).toBe('Bearer bt-secret-123');
+    expect(snapshot.intervalsEvents.length).toBe(1);
   });
 
   it('maps backward-compat hash aliases accurately', () => {

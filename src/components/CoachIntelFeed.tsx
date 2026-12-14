@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Brain, Flag, MessageSquare, Search, ShieldCheck } from 'lucide-react';
 import type { CoachIntelSnapshot, SportId } from '../types/sztab';
-import { SPORT_IDS, SPORT_META } from './sportMeta';
+import { SPORT_IDS, getSportMeta } from './sportMeta';
 
 interface CoachIntelFeedProps {
   intel: CoachIntelSnapshot;
@@ -94,11 +94,11 @@ export function CoachIntelFeed({ intel }: CoachIntelFeedProps) {
               onClick={() => setAppFilter(sp)}
               className={`rounded-lg px-2.5 py-1 text-xs font-semibold border cursor-pointer ${
                 appFilter === sp
-                  ? SPORT_META[sp].badgeClass
+                  ? getSportMeta(sp).badgeClass
                   : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
               }`}
             >
-              {SPORT_META[sp].name}
+              {getSportMeta(sp).name}
             </button>
           ))}
         </div>
@@ -154,7 +154,7 @@ export function CoachIntelFeed({ intel }: CoachIntelFeedProps) {
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-1.5">
-                    <span className={`rounded border px-1.5 py-0.5 font-semibold ${SPORT_META[note.fromApp]?.badgeClass ?? ''}`}>
+                    <span className={`rounded border px-1.5 py-0.5 font-semibold ${getSportMeta(note.fromApp).badgeClass}`}>
                       {note.fromApp}
                     </span>
                     <span className="text-[var(--text-muted)]">→</span>
@@ -203,8 +203,8 @@ export function CoachIntelFeed({ intel }: CoachIntelFeedProps) {
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${SPORT_META[g.sourceApp].badgeClass}`}>
-                      {SPORT_META[g.sourceApp].name}
+                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${getSportMeta(g.sourceApp).badgeClass}`}>
+                      {getSportMeta(g.sourceApp).name}
                     </span>
                     {g.targetDate && (
                       <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
@@ -234,8 +234,8 @@ export function CoachIntelFeed({ intel }: CoachIntelFeedProps) {
                   key={r.id}
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 flex items-start gap-2.5"
                 >
-                  <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${SPORT_META[r.sourceApp].badgeClass}`}>
-                    {SPORT_META[r.sourceApp].shortName}
+                  <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${getSportMeta(r.sourceApp).badgeClass}`}>
+                    {getSportMeta(r.sourceApp).shortName}
                   </span>
                   <span className="text-xs text-[var(--text-primary)]">{r.rule}</span>
                 </div>
@@ -267,8 +267,8 @@ export function CoachIntelFeed({ intel }: CoachIntelFeedProps) {
                 className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 space-y-1"
               >
                 <div className="flex items-center justify-between text-[10px]">
-                  <span className={`rounded border px-1.5 py-0.5 font-semibold ${SPORT_META[m.sourceApp].badgeClass}`}>
-                    {SPORT_META[m.sourceApp].name}
+                  <span className={`rounded border px-1.5 py-0.5 font-semibold ${getSportMeta(m.sourceApp).badgeClass}`}>
+                    {getSportMeta(m.sourceApp).name}
                   </span>
                   <span className="rounded bg-[var(--bg-surface-muted)] px-1.5 py-0.5 text-[var(--text-secondary)]">
                     {m.category}

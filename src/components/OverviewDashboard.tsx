@@ -20,7 +20,7 @@ import type {
   ReadOnlyLiveSnapshot,
   SztabDashboardPrefs,
 } from '../types/sztab';
-import { SPORT_META } from './sportMeta';
+import { getSportMeta } from './sportMeta';
 
 interface OverviewDashboardProps {
   snapshot: ReadOnlyLiveSnapshot;
@@ -192,7 +192,7 @@ export function OverviewDashboard({
           ) : (
             <div className="space-y-2.5">
               {todayPlanned.map((s) => {
-                const meta = SPORT_META[s.sport];
+                const meta = getSportMeta(s.sport);
                 return (
                   <div
                     key={s.id}
@@ -232,7 +232,7 @@ export function OverviewDashboard({
               {todayCompleted
                 .filter((l) => !todayPlanned.some((p) => p.actualSession?.id === l.id))
                 .map((log) => {
-                  const meta = SPORT_META[log.sourceApp];
+                  const meta = getSportMeta(log.sourceApp);
                   return (
                     <div
                       key={log.id}
@@ -351,9 +351,9 @@ export function OverviewDashboard({
                       {card.relatedSports.map((sp) => (
                         <span
                           key={sp}
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${SPORT_META[sp].badgeClass}`}
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${getSportMeta(sp).badgeClass}`}
                         >
-                          {SPORT_META[sp].shortName}
+                          {getSportMeta(sp).shortName}
                         </span>
                       ))}
                     </div>

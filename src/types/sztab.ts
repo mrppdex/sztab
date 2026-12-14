@@ -288,7 +288,7 @@ export interface ReadinessCheckIn {
 
 export interface CoachPeerNote {
   id: string;
-  fromApp: SportId;
+  fromApp: SportId | string;
   toApp: SportId | string;
   category: string;
   priority: 'high' | 'medium' | 'low';

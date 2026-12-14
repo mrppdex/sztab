@@ -381,7 +381,12 @@ function parseBiegatakState(
 ) {
   if (!isRecord(state)) return;
 
-  const profile = isRecord(state.profile) ? state.profile : null;
+  const coachStore = isRecord(state.coachStore) ? state.coachStore : null;
+  const profile = isRecord(state.profile)
+    ? state.profile
+    : coachStore && isRecord(coachStore.profile)
+      ? coachStore.profile
+      : null;
   if (profile) {
     const athleteName = str(profile.athleteName);
     if (athleteName && !intel.athleteName) {
@@ -419,8 +424,13 @@ function parseBiegatakState(
     }
   }
 
-  if (Array.isArray(state.memories)) {
-    state.memories.forEach((m, idx) => {
+  const rawMemories = Array.isArray(state.memories)
+    ? state.memories
+    : Array.isArray(coachStore?.memories)
+      ? coachStore.memories
+      : [];
+  if (rawMemories.length > 0) {
+    rawMemories.forEach((m, idx) => {
       if (typeof m === 'string' && m.trim()) {
         intel.memories.push({
           id: `biegatak-mem-${idx}`,
@@ -445,7 +455,6 @@ function parseBiegatakState(
     });
   }
 
-  const coachStore = isRecord(state.coachStore) ? state.coachStore : null;
   const orchPlan =
     (coachStore && isRecord(coachStore.orchestratedPlan)
       ? coachStore.orchestratedPlan
@@ -461,7 +470,7 @@ function parseBiegatakState(
     const startTime = str(raw.startTime, '12:30');
     const slot = inferSlotFromTime(startTime, raw.slot);
     const durationMin = Math.max(15, num(raw.durationMin ?? raw.duration_min, 45));
-    const rpe = num(raw.rpe, 5);
+    const rpe = num(raw.targetRpe ?? raw.rpe, 5);
     const category = str(raw.category || raw.type, 'easy_run');
     const intensity = normalizeIntensity(raw.intensity, rpe);
     const systemLoad = isRecord(raw.systemLoad)
@@ -1419,18 +1428,36 @@ export function createDemoSnapshot(
 async function safeGetJson(
   fetchImpl: typeof fetch,
   url: string,
+  extraHeaders?: Record<string, string>,
 ): Promise<Record<string, unknown> | null> {
   try {
     const res = await fetchImpl(url, {
       method: 'GET',
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        ...(extraHeaders ?? {}),
+      },
     });
     if (!res.ok) return null;
     const data = await res.json();
     return isRecord(data) ? data : null;
   } catch {
     return null;
+  }
+}
+
+function readLocalBiegatakBackendToken(): string {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    return '';
+  }
+  try {
+    const raw = localStorage.getItem('biegatak.runtimeConfig.v1');
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { backendToken?: unknown };
+    return typeof parsed?.backendToken === 'string' ? parsed.backendToken.trim() : '';
+  } catch {
+    return '';
   }
 }
 
@@ -1453,7 +1480,6 @@ export async function loadReadOnlyLiveSnapshot(
     fieldworkRes,
     coachLoadRes,
     coachNotesRes,
-    biegatakOverviewRes,
     secretsRes,
   ] = await Promise.all([
     safeGetJson(fetchImpl, '/api/sync/state/biegatak'),
@@ -1461,9 +1487,21 @@ export async function loadReadOnlyLiveSnapshot(
     safeGetJson(fetchImpl, '/api/sync/state/fieldwork'),
     safeGetJson(fetchImpl, '/api/coach/load?days=30'),
     safeGetJson(fetchImpl, '/api/coach/notes?include_acknowledged=true'),
-    safeGetJson(fetchImpl, '/biegatak-api/api/overview'),
     safeGetJson(fetchImpl, '/api/sync/secrets?mode=decrypt'),
   ]);
+
+  const vaultSecrets = secretsRes && isRecord(secretsRes.secrets) ? secretsRes.secrets : null;
+  const biegatakBackendToken =
+    (vaultSecrets && typeof vaultSecrets.biegatak_backend_token === 'string'
+      ? vaultSecrets.biegatak_backend_token.trim()
+      : '') || readLocalBiegatakBackendToken();
+
+  // Only query biegatak-api when a Bearer token is configured, avoiding 401 console noise.
+  const biegatakOverviewRes = biegatakBackendToken
+    ? await safeGetJson(fetchImpl, '/biegatak-api/api/overview', {
+        Authorization: `Bearer ${biegatakBackendToken}`,
+      })
+    : null;
 
   const sessions: UnifiedSession[] = [];
   const appLogs: CompletedWorkoutLog[] = [];
@@ -1511,7 +1549,7 @@ export async function loadReadOnlyLiveSnapshot(
   if (coachNotesRes && Array.isArray(coachNotesRes.notes)) {
     for (const rawNote of coachNotesRes.notes) {
       if (!isRecord(rawNote)) continue;
-      const fromApp = str(rawNote.from_app ?? rawNote.fromApp, 'biegatak').toLowerCase() as SportId;
+      const fromApp = str(rawNote.from_app ?? rawNote.fromApp, 'biegatak').toLowerCase();
       const toApp = str(rawNote.to_app ?? rawNote.toApp, 'sztab').toLowerCase();
       const priority = str(rawNote.priority, 'medium').toLowerCase();
       intel.peerNotes.push({
@@ -1551,10 +1589,13 @@ export async function loadReadOnlyLiveSnapshot(
     }
   }
 
-  const intervalsEvents =
+  const rawOverviewEvents =
     biegatakOverviewRes && Array.isArray(biegatakOverviewRes.plannedEvents)
-      ? (biegatakOverviewRes.plannedEvents as ReadOnlyLiveSnapshot['intervalsEvents'])
-      : [];
+      ? biegatakOverviewRes.plannedEvents
+      : biegatakOverviewRes && Array.isArray(biegatakOverviewRes.events)
+        ? biegatakOverviewRes.events
+        : [];
+  const intervalsEvents = rawOverviewEvents as ReadOnlyLiveSnapshot['intervalsEvents'];
 
   return {
     weekStartIso,

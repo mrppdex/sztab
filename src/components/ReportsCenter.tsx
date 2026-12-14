@@ -17,7 +17,7 @@ import type {
   ComplianceAuditReport,
   SztabSession,
 } from '../types/sztab';
-import { SPORT_IDS, SPORT_META, SYSTEM_KEYS, SYSTEM_META } from './sportMeta';
+import { SPORT_IDS, SYSTEM_KEYS, SYSTEM_META, getSportMeta } from './sportMeta';
 
 interface ReportsCenterProps {
   report: ComplianceAuditReport;
@@ -135,7 +135,7 @@ export function ReportsCenter({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {SPORT_IDS.map((sport) => {
             const b = report.sportBreakdown[sport];
-            const meta = SPORT_META[sport];
+            const meta = getSportMeta(sport);
             return (
               <div
                 key={sport}

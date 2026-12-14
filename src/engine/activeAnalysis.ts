@@ -10,6 +10,7 @@ import type {
   SportId,
   UnifiedSession,
 } from '../types/sztab.ts';
+import { isSportId } from '../components/sportMeta.ts';
 import { analyzeCausalEdges } from './interference.ts';
 import { addDaysIso, computeLoadForecast, summarizeSystemTotals } from './loadForecast.ts';
 import { generateComplianceAuditReport } from './reporting.ts';
@@ -239,9 +240,10 @@ export function runActiveAnalysis(
       new Set(
         weekSessions
           .filter((s) => s.id === edge.sourceSessionId || s.id === edge.targetSessionId)
-          .map((s) => s.sport),
+          .map((s) => s.sport)
+          .filter((sp): sp is SportId => isSportId(sp)),
       ),
-    ) as SportId[];
+    );
 
     insights.push({
       id: `insight-${edge.id}`,
@@ -295,13 +297,18 @@ export function runActiveAnalysis(
 
   // 5. High-priority unacknowledged peer notes
   for (const note of snapshot.intel.peerNotes.filter((n) => !n.acknowledgedAt && n.priority === 'high')) {
+    const relatedSports: SportId[] = [];
+    if (isSportId(note.fromApp)) relatedSports.push(note.fromApp);
+    if (isSportId(note.toApp) && !relatedSports.includes(note.toApp)) {
+      relatedSports.push(note.toApp);
+    }
     insights.push({
       id: `insight-note-${note.id}`,
       category: 'watch',
       severity: 'warning',
       title: `Coach Note (${note.fromApp} → ${note.toApp})`,
       detail: note.message,
-      relatedSports: [note.fromApp],
+      relatedSports,
     });
   }
 

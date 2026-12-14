@@ -19,7 +19,7 @@ import type {
   SessionOrigin,
   UnifiedSession,
 } from '../types/sztab';
-import { SPORT_META, SYSTEM_KEYS, SYSTEM_META, TIER_LABELS, resolveSportDeepLink } from './sportMeta';
+import { SYSTEM_KEYS, SYSTEM_META, TIER_LABELS, getSportMeta, resolveSportDeepLink } from './sportMeta';
 
 interface UnifiedCalendarProps {
   weekStartIso: string;
@@ -200,7 +200,7 @@ export function UnifiedCalendar({
                   ) : (
                     <div className="space-y-2">
                       {daySessions.map((s) => {
-                        const meta = SPORT_META[s.sport];
+                        const meta = getSportMeta(s.sport);
                         const hasCritical = visibleEdges.some(
                           (e) =>
                             e.severity === 'critical' &&
@@ -341,7 +341,7 @@ export function UnifiedCalendar({
                       key={s.id}
                       type="button"
                       onClick={() => setSelectedSession(s)}
-                      className={`w-full text-left rounded border px-1.5 py-0.5 text-[10px] font-semibold truncate cursor-pointer ${SPORT_META[s.sport].badgeClass}`}
+                      className={`w-full text-left rounded border px-1.5 py-0.5 text-[10px] font-semibold truncate cursor-pointer ${getSportMeta(s.sport).badgeClass}`}
                     >
                       {s.completed ? '✓ ' : ''}
                       {s.title}
@@ -400,8 +400,8 @@ export function UnifiedCalendar({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${SPORT_META[selectedSession.sport].badgeClass}`}>
-                    {SPORT_META[selectedSession.sport].name}
+                  <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${getSportMeta(selectedSession.sport).badgeClass}`}>
+                    {getSportMeta(selectedSession.sport).name}
                   </span>
                   <span className="rounded bg-[var(--bg-surface-muted)] px-2 py-0.5 text-[10px] font-semibold">
                     Origin: {originBadgeLabel(selectedSession.origin, selectedSession.orchestratedBy)}
@@ -517,7 +517,7 @@ export function UnifiedCalendar({
                 href={resolveSportDeepLink(selectedSession.sport, selectedSession.deepLink)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-command)] px-3.5 py-2 text-xs font-semibold text-[var(--text-inverse)]"
               >
-                Open in {SPORT_META[selectedSession.sport].name}
+                Open in {getSportMeta(selectedSession.sport).name}
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>

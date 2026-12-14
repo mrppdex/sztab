@@ -24,7 +24,7 @@ import type {
 } from '../types/sztab';
 import {
   SPORT_IDS,
-  SPORT_META,
+  getSportMeta,
   SYSTEM_KEYS,
   SYSTEM_META,
   TIER_LABELS,
@@ -267,7 +267,7 @@ export function TelemetryLab({
               const y2 = 34 + tIdx * 58;
               const width = Math.max(2, (flow.value / sankeyData.maxFlow) * 14);
               const isHot = hoveredLink === flow.id;
-              const color = SPORT_META[flow.sport].hexDark;
+              const color = getSportMeta(flow.sport).hexDark;
 
               return (
                 <path
@@ -281,7 +281,7 @@ export function TelemetryLab({
                   onMouseLeave={() => setHoveredLink(null)}
                   className="cursor-pointer transition-opacity"
                 >
-                  <title>{`${SPORT_META[flow.sport].name} → ${SYSTEM_META[flow.system].label}: ${Math.round(flow.value)} load`}</title>
+                  <title>{`${getSportMeta(flow.sport).name} → ${SYSTEM_META[flow.system].label}: ${Math.round(flow.value)} load`}</title>
                 </path>
               );
             })}
@@ -289,7 +289,7 @@ export function TelemetryLab({
             {/* Left Nodes: Sports */}
             {SPORT_IDS.map((sport, i) => {
               const y = 20 + i * 78;
-              const meta = SPORT_META[sport];
+              const meta = getSportMeta(sport);
               const tier = TIER_LABELS[config.sportDirectives[sport].priorityTier];
               return (
                 <g key={sport}>
@@ -360,7 +360,7 @@ export function TelemetryLab({
                   <th className="p-2 text-left text-[var(--text-muted)]">Sport</th>
                   {SPORT_IDS.map((col) => (
                     <th key={col} className="p-2 text-center font-bold text-[var(--text-primary)]">
-                      {SPORT_META[col].name}
+                      {getSportMeta(col).name}
                     </th>
                   ))}
                 </tr>
@@ -369,7 +369,7 @@ export function TelemetryLab({
                 {SPORT_IDS.map((row) => (
                   <tr key={row} className="border-t border-[var(--border-subtle)]">
                     <td className="p-2 font-bold text-[var(--text-primary)]">
-                      {SPORT_META[row].name}
+                      {getSportMeta(row).name}
                     </td>
                     {SPORT_IDS.map((col) => {
                       const c = matrix[`${row}:${col}`];
