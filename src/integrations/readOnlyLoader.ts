@@ -811,6 +811,7 @@ function parseCruxlabState(
           : undefined;
       logsOut.push({
         id: str(log.id, `cruxlab-log-${localDate}-${idx}`),
+        externalEventId: str(log.externalEventId ?? log.external_event_id ?? log.id) || undefined,
         sourceApp: 'cruxlab',
         occurredAt: str(log.occurredAt || log.loggedAt || log.createdAt, `${localDate}T18:30:00Z`),
         localDate,
@@ -1025,6 +1026,7 @@ function parseFieldworkState(
       const summary = str(log.summary || log.notes || log.title);
       logsOut.push({
         id: str(log.id, `fieldwork-log-${localDate}-${idx}`),
+        externalEventId: str(log.externalEventId ?? log.external_event_id ?? log.id) || undefined,
         sourceApp: 'fieldwork',
         occurredAt: str(log.occurredAt || log.createdAt, `${localDate}T18:00:00Z`),
         localDate,
@@ -1136,16 +1138,84 @@ function parseCoachLoadEvents(rawEvents: unknown[]): CompletedWorkoutLog[] {
   return logs;
 }
 
+function normalizeSummaryText(text?: string): string {
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function isPlannedCompletionLog(log: CompletedWorkoutLog): boolean {
+  if (log.completionSource === 'planned_checkbox') return true;
+  if (log.id.startsWith('planned-')) return true;
+  if (log.externalEventId?.startsWith('planned-')) return true;
+  return false;
+}
+
+function areLogsSameWorkout(a: CompletedWorkoutLog, b: CompletedWorkoutLog): boolean {
+  if (a.sourceApp !== b.sourceApp) return false;
+
+  // (a) matching non-empty externalEventId (or one's id equals the other's externalEventId)
+  if (a.externalEventId && b.externalEventId && a.externalEventId === b.externalEventId) {
+    return true;
+  }
+  if (a.externalEventId && a.externalEventId === b.id) return true;
+  if (b.externalEventId && b.externalEventId === a.id) return true;
+
+  const sameDate =
+    a.localDate === b.localDate ||
+    (Boolean(a.plannedDate) && (a.plannedDate === b.localDate || a.plannedDate === b.plannedDate)) ||
+    (Boolean(b.plannedDate) && (b.plannedDate === a.localDate || b.plannedDate === a.plannedDate));
+  if (!sameDate) return false;
+
+  // (b) same date AND both are planned-session completions
+  if (isPlannedCompletionLog(a) && isPlannedCompletionLog(b)) {
+    return true;
+  }
+
+  // (c) same date AND normalized modality + durationMin match, OR one summary contains the other (>= 6 chars)
+  const modA = a.modality.trim().toLowerCase();
+  const modB = b.modality.trim().toLowerCase();
+  if (modA && modA === modB && a.durationMin === b.durationMin) {
+    return true;
+  }
+
+  const sumA = normalizeSummaryText(a.summary);
+  const sumB = normalizeSummaryText(b.summary);
+  if (sumA.length >= 6 && sumB.length >= 6 && (sumA.includes(sumB) || sumB.includes(sumA))) {
+    return true;
+  }
+
+  return false;
+}
+
+function mergeCollidingLogs(primary: CompletedWorkoutLog, secondary: CompletedWorkoutLog): CompletedWorkoutLog {
+  return {
+    ...primary,
+    externalEventId: primary.externalEventId ?? secondary.externalEventId,
+    rpe: primary.rpe ?? secondary.rpe,
+    lowerBodyLoad: primary.lowerBodyLoad ?? secondary.lowerBodyLoad,
+    upperBodyLoad: primary.upperBodyLoad ?? secondary.upperBodyLoad,
+    fingerLoad: primary.fingerLoad ?? secondary.fingerLoad,
+    cardioLoad: primary.cardioLoad ?? secondary.cardioLoad,
+    distanceKm: primary.distanceKm ?? secondary.distanceKm,
+    elevationGainM: primary.elevationGainM ?? secondary.elevationGainM,
+    soreness: primary.soreness ?? secondary.soreness,
+    summary: primary.summary ?? secondary.summary,
+    plannedDate: primary.plannedDate ?? secondary.plannedDate,
+    completionSource: primary.completionSource ?? secondary.completionSource,
+  };
+}
+
 function deduplicateLogs(logs: CompletedWorkoutLog[]): CompletedWorkoutLog[] {
-  const seen = new Set<string>();
   const out: CompletedWorkoutLog[] = [];
   for (const log of logs) {
-    const key = log.externalEventId
-      ? `${log.sourceApp}:${log.externalEventId}`
-      : `${log.sourceApp}:${log.localDate}:${log.modality}:${log.durationMin}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(log);
+    const existingIdx = out.findIndex((prev) => areLogsSameWorkout(prev, log));
+    if (existingIdx >= 0) {
+      out[existingIdx] = mergeCollidingLogs(out[existingIdx], log);
+    } else {
+      out.push({ ...log });
+    }
   }
   return out.sort((a, b) => b.localDate.localeCompare(a.localDate));
 }
@@ -1156,13 +1226,31 @@ function matchCompletedLogsToSessions(
 ): UnifiedSession[] {
   const usedLogIds = new Set<string>();
   return sessions.map((session) => {
-    const match = logs.find(
+    const candidates = logs.filter(
       (log) =>
         !usedLogIds.has(log.id) &&
         log.sourceApp === session.sport &&
         (log.localDate === session.date || log.plannedDate === session.date),
     );
-    if (!match) return session;
+    if (candidates.length === 0) return session;
+
+    const normTitle = normalizeSummaryText(session.title);
+    const match =
+      candidates.find(
+        (log) =>
+          log.plannedDate === session.date ||
+          isPlannedCompletionLog(log),
+      ) ??
+      candidates.find((log) => {
+        const sum = normalizeSummaryText(log.summary);
+        return (
+          normTitle.length >= 4 &&
+          sum.length >= 4 &&
+          (sum.includes(normTitle) || normTitle.includes(sum))
+        );
+      }) ??
+      candidates[0];
+
     usedLogIds.add(match.id);
     match.matchedSessionId = session.id;
     return {
@@ -1807,7 +1895,7 @@ export async function loadReadOnlyLiveSnapshot(
     coachLoadRes && Array.isArray(coachLoadRes.events)
       ? parseCoachLoadEvents(coachLoadRes.events)
       : [];
-  const completedLogs = deduplicateLogs([...loadEvents, ...appLogs]);
+  const completedLogs = deduplicateLogs([...appLogs, ...loadEvents]);
   const matchedSessions = matchCompletedLogsToSessions(sessions, completedLogs);
   const historicalLoad = buildHistoricalLoadSeries(completedLogs, weekStartIso, 14);
 

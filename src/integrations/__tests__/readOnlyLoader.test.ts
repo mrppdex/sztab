@@ -429,4 +429,163 @@ describe('readOnlyLoader & strict read-only guarantees', () => {
     expect(parseTabFromHash('#telemetry')).toBe('telemetry');
     expect(parseTabFromHash('#reports')).toBe('reports');
   });
+
+  it('deduplicates CruxLab & Fieldwork planned completions with edited durations and produces 0 unplanned logs', async () => {
+    const mockFetch = async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/sync/state/cruxlab') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              activePlan: {
+                id: 'cx-plan-1',
+                weeks: [
+                  {
+                    weekNumber: 1,
+                    startDate: '2026-12-07',
+                    sessions: [
+                      {
+                        id: 'cx-planned-mon',
+                        dayOfWeek: 0,
+                        discipline: 'boulder',
+                        title: 'Boulder circuits (aerobic, open hand)',
+                        targetDurationMin: 60,
+                        targetRpe: 6,
+                        completed: true,
+                      },
+                    ],
+                  },
+                ],
+              },
+              sessionLogs: [
+                {
+                  id: 'planned-cx-planned-mon',
+                  localDate: '2026-12-07',
+                  plannedDate: '2026-12-07',
+                  durationMin: 30, // User edited 60m -> 30m
+                  rpe: 6,
+                  discipline: 'boulder',
+                  summary: 'Boulder circuits (aerobic, open hand)',
+                  completionSource: 'planned_checkbox',
+                },
+                {
+                  id: 'uuid-cx-2',
+                  localDate: '2026-12-08',
+                  durationMin: 40,
+                  rpe: 7,
+                  discipline: 'lead',
+                  summary: 'Endurance ARC traverse',
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === '/api/sync/state/fieldwork') {
+        return new Response(
+          JSON.stringify({
+            state: {
+              adaptive: {
+                orchestratedSchedule: {
+                  '2026-12-09': {
+                    id: 'fw-planned-wed',
+                    date: '2026-12-09',
+                    planId: 'cali',
+                    minutes: 45,
+                    title: 'Upper Body & Core',
+                  },
+                },
+                sessions: [
+                  {
+                    id: 'fw-log-1',
+                    date: '2026-12-09',
+                    planId: 'cali',
+                    minutes: 35, // Edited 45m -> 35m
+                    rpe: 6,
+                    title: 'Upper Body & Core',
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === '/api/coach/load?days=30') {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'load-cx-1',
+                source_app: 'cruxlab',
+                external_event_id: 'planned-cx-planned-mon',
+                local_date: '2026-12-07',
+                duration_min: 60,
+                rpe: 6,
+                load_score: 48,
+                finger_load: 28,
+                modality: 'boulder',
+                summary: '60m cruxlab boulder circuits (aerobic, open hand)',
+                meta_json: { plannedDate: '2026-12-07', completionSource: 'planned_checkbox' },
+              },
+              {
+                id: 'load-cx-2',
+                source_app: 'cruxlab',
+                external_event_id: 'other-uuid-from-coach', // UUID mismatch -> summary containment match
+                local_date: '2026-12-08',
+                duration_min: 45,
+                rpe: 7,
+                load_score: 40,
+                finger_load: 22,
+                modality: 'lead',
+                summary: '45m cruxlab endurance arc traverse',
+              },
+              {
+                id: 'load-fw-1',
+                source_app: 'fieldwork',
+                external_event_id: 'fw-log-1',
+                local_date: '2026-12-09',
+                duration_min: 45,
+                rpe: 6,
+                load_score: 36,
+                upper_body_load: 24,
+                modality: 'cali',
+                summary: 'Upper Body & Core',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const snapshot = await loadReadOnlyLiveSnapshot({
+      weekStartIso: '2026-12-07',
+      getUserFn: async () => ({ id: 'u1', email: 'pawel@example.com' }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    // CruxLab planned session matched with edited 30m duration & fingerLoad filled from load event
+    const cxPlanned = snapshot.sessions.find((s) => s.id === 'cx-planned-mon');
+    expect(cxPlanned?.completed).toBe(true);
+    expect(cxPlanned?.actualSession?.durationMin).toBe(30);
+    expect(cxPlanned?.actualSession?.fingerLoad).toBe(28);
+
+    // Fieldwork planned session matched with edited 35m duration & upperBodyLoad filled from load event
+    const fwPlanned = snapshot.sessions.find((s) => s.id === 'fw-planned-wed');
+    expect(fwPlanned?.completed).toBe(true);
+    expect(fwPlanned?.actualSession?.durationMin).toBe(35);
+    expect(fwPlanned?.actualSession?.upperBodyLoad).toBe(24);
+
+    // Total deduplicated logs = 3 (Mon CruxLab, Tue CruxLab, Wed Fieldwork), NOT 6
+    expect(snapshot.completedLogs).toHaveLength(3);
+    // Only Tue CruxLab (2026-12-08, no planned session) is unmatched; Mon & Wed have 0 unplanned duplicates
+    const unmatched = snapshot.completedLogs.filter((l) => !l.matchedSessionId);
+    expect(unmatched).toHaveLength(1);
+    expect(unmatched[0].localDate).toBe('2026-12-08');
+    expect(unmatched[0].durationMin).toBe(40);
+    expect(unmatched[0].fingerLoad).toBe(22);
+  });
 });

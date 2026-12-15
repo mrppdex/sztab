@@ -204,7 +204,9 @@ export function OverviewDashboard({
                           {meta.name}
                         </span>
                         <span className="font-mono-num text-xs text-[var(--text-muted)]">
-                          {s.startTime} · {s.durationMin}m
+                          {s.completed && s.actualSession && s.actualSession.durationMin !== s.durationMin
+                            ? `${s.startTime} · ${s.actualSession.durationMin}m (planned ${s.durationMin}m)`
+                            : `${s.startTime} · ${s.durationMin}m`}
                         </span>
                         {s.completed ? (
                           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
@@ -230,7 +232,7 @@ export function OverviewDashboard({
               })}
 
               {todayCompleted
-                .filter((l) => !todayPlanned.some((p) => p.actualSession?.id === l.id))
+                .filter((l) => !l.matchedSessionId && !todayPlanned.some((p) => p.actualSession?.id === l.id))
                 .map((log) => {
                   const meta = getSportMeta(log.sourceApp);
                   return (
