@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  estimateSystemLoad,
   loadReadOnlyLiveSnapshot,
   normalizeNoteContext,
 } from '../readOnlyLoader.ts';
@@ -353,6 +354,70 @@ describe('readOnlyLoader & strict read-only guarantees', () => {
     expect(s2?.date).toBe('2026-12-11');
     expect(s2?.durationMin).toBe(60);
     expect(s2?.origin).toBe('coach');
+    // sRPE 600 / FLI 48 must never inflate CruxLab TSS or tendon load to 600
+    expect(s1?.systemLoad.totalTss).toBeLessThan(65);
+    expect(s1?.systemLoad.tendon_pulley).toBeLessThanOrEqual(54);
+    expect(s1?.systemLoad.aerobic_cardio).toBeLessThan(20);
+  });
+
+  it('calibrates running > high-density climbing > rest-heavy climbing and keeps strength predictable', async () => {
+    const run = estimateSystemLoad('biegatak', 60, 'high', 'threshold');
+    const denseClimb = estimateSystemLoad(
+      'cruxlab',
+      60,
+      'high',
+      'boulder',
+      undefined,
+      '4x4 Power Endurance Circuits',
+    );
+    const boulder = estimateSystemLoad(
+      'cruxlab',
+      60,
+      'high',
+      'boulder',
+      undefined,
+      'Limit Bouldering long rests',
+    );
+    const strength = estimateSystemLoad('fieldwork', 60, 'moderate', 'strength_lower');
+
+    expect(run.totalTss).toBeGreaterThan(denseClimb.totalTss);
+    expect(denseClimb.totalTss).toBeGreaterThan(boulder.totalTss);
+    expect(denseClimb.aerobic_cardio).toBeGreaterThan(boulder.aerobic_cardio);
+    expect(strength.totalTss).toBeGreaterThan(30);
+    expect(strength.totalTss).toBeLessThan(60);
+
+    // Also verify /api/coach/load raw sRPE (490) normalizes to TSS scale
+    const mockFetch = async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/coach/load?days=30') {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'raw-srpe-1',
+                source_app: 'cruxlab',
+                local_date: '2026-12-08',
+                duration_min: 70,
+                rpe: 7,
+                load_score: 490,
+                finger_load: 240,
+                modality: 'climbing_boulder',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const snap = await loadReadOnlyLiveSnapshot({
+      weekStartIso: '2026-12-07',
+      getUserFn: async () => ({ id: 'u1', email: 'pawel@example.com' }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+    expect(snap.completedLogs[0].loadScore).toBeLessThan(60);
+    expect(snap.completedLogs[0].fingerLoad).toBeLessThanOrEqual(54);
   });
 
   it('maps backward-compat hash aliases accurately', () => {

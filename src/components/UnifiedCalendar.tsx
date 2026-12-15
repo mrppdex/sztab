@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -39,6 +39,25 @@ function originBadgeLabel(origin: SessionOrigin, orchestratedBy?: string): strin
   return 'Prior';
 }
 
+interface ArcGeometry {
+  edge: CausalEdge;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cx1: number;
+  cy1: number;
+  cx2: number;
+  cy2: number;
+  midX: number;
+  midY: number;
+}
+
+function getArcStroke(edge: CausalEdge): string {
+  if (edge.kind === 'synergy') return '#10b981';
+  return edge.severity === 'critical' ? '#e11d48' : '#f59e0b';
+}
+
 export function UnifiedCalendar({
   weekStartIso,
   sessions,
@@ -49,7 +68,12 @@ export function UnifiedCalendar({
   const [viewMode, setViewMode] = useState<'week' | 'mesocycle'>('week');
   const [arcMode, setArcMode] = useState<'all' | 'interference' | 'synergy' | 'off'>('all');
   const [selectedSession, setSelectedSession] = useState<UnifiedSession | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [arcGeometries, setArcGeometries] = useState<ArcGeometry[]>([]);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
 
   const weekDates = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDaysIso(weekStartIso, i)),
@@ -73,6 +97,106 @@ export function UnifiedCalendar({
     if (arcMode === 'off') return [];
     return edges.filter((e) => (arcMode === 'all' ? true : e.kind === arcMode));
   }, [edges, arcMode]);
+
+  const activeEdge = useMemo(
+    () => edges.find((e) => e.id === (hoveredEdgeId ?? selectedEdgeId)) ?? null,
+    [edges, hoveredEdgeId, selectedEdgeId],
+  );
+
+  const setCardRef = useCallback(
+    (id: string) => (el: HTMLElement | null) => {
+      if (el) cardRefs.current.set(id, el);
+      else cardRefs.current.delete(id);
+    },
+    [],
+  );
+
+  const computeArcs = useCallback(() => {
+    const container = gridContainerRef.current;
+    if (!container || viewMode !== 'week' || visibleEdges.length === 0) {
+      setArcGeometries([]);
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const next: ArcGeometry[] = [];
+
+    visibleEdges.forEach((edge, idx) => {
+      const srcEl = cardRefs.current.get(edge.sourceSessionId);
+      const tgtEl = cardRefs.current.get(edge.targetSessionId);
+      if (!srcEl || !tgtEl) return;
+
+      const sRect = srcEl.getBoundingClientRect();
+      const tRect = tgtEl.getBoundingClientRect();
+
+      const sCenterX = sRect.left - cRect.left + sRect.width * 0.5;
+      const sCenterY = sRect.top - cRect.top + sRect.height * 0.5;
+      const tCenterX = tRect.left - cRect.left + tRect.width * 0.5;
+      const tCenterY = tRect.top - cRect.top + tRect.height * 0.5;
+      const dxRaw = tCenterX - sCenterX;
+
+      let x1: number;
+      let y1: number;
+      let x2: number;
+      let y2: number;
+      let cx1: number;
+      let cy1: number;
+      let cx2: number;
+      let cy2: number;
+
+      if (Math.abs(dxRaw) < 20) {
+        // Same-day stacked cards: bow outward to the side so the arc stays clear
+        const bow = (idx % 2 === 0 ? 1 : -1) * (26 + (idx % 2) * 12);
+        const anchorX = sCenterX + (bow > 0 ? sRect.width * 0.38 : -sRect.width * 0.38);
+        x1 = anchorX;
+        y1 = sCenterY;
+        x2 = tCenterX + (bow > 0 ? tRect.width * 0.38 : -tRect.width * 0.38);
+        y2 = tCenterY;
+        cx1 = x1 + bow;
+        cy1 = y1 + (y2 - y1) * 0.25;
+        cx2 = x2 + bow;
+        cy2 = y1 + (y2 - y1) * 0.75;
+      } else {
+        // Cross-day cards: anchor near inner card edges and arch cleanly above
+        const dir = dxRaw > 0 ? 1 : -1;
+        x1 = sCenterX + dir * Math.min(28, sRect.width * 0.28);
+        y1 = sRect.top - cRect.top + Math.min(18, sRect.height * 0.25);
+        x2 = tCenterX - dir * Math.min(28, tRect.width * 0.28);
+        y2 = tRect.top - cRect.top + Math.min(18, tRect.height * 0.25);
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const archLift = 26 + (idx % 3) * 14;
+        cx1 = x1 + dx * 0.25;
+        cy1 = Math.min(y1, y2) - archLift;
+        cx2 = x1 + dx * 0.75;
+        cy2 = Math.min(y1, y2) - archLift + dy * 0.1;
+      }
+
+      const midX = (x1 + 3 * cx1 + 3 * cx2 + x2) / 8;
+      const midY = (y1 + 3 * cy1 + 3 * cy2 + y2) / 8;
+
+      next.push({ edge, x1, y1, x2, y2, cx1, cy1, cx2, cy2, midX, midY });
+    });
+
+    setArcGeometries(next);
+  }, [visibleEdges, viewMode]);
+
+  useLayoutEffect(() => {
+    computeArcs();
+    const raf = requestAnimationFrame(() => computeArcs());
+    return () => cancelAnimationFrame(raf);
+  }, [computeArcs, weekSessions, weekStartIso]);
+
+  useEffect(() => {
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const ro = new ResizeObserver(() => computeArcs());
+    ro.observe(container);
+    window.addEventListener('resize', computeArcs);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', computeArcs);
+    };
+  }, [computeArcs]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -164,89 +288,210 @@ export function UnifiedCalendar({
       {/* Week View */}
       {viewMode === 'week' ? (
         <section className="sztab-card p-4 space-y-3 overflow-x-auto">
-          <div className="grid grid-cols-1 md:grid-cols-7 gap-3 min-w-[780px]">
-            {weekDates.map((date, idx) => {
-              const holiday = getIrishBankHoliday(date);
-              const daySessions = weekSessions.filter((s) => s.date === date);
-              return (
-                <div
-                  key={date}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 flex flex-col gap-2 min-h-[190px]"
-                >
-                  <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5">
-                    <div>
-                      <div className="text-[11px] font-bold uppercase text-[var(--text-muted)]">
-                        {DAY_LABELS[idx]}
+          <div ref={gridContainerRef} className="relative min-w-[780px] pt-3">
+            {arcGeometries.length > 0 && (
+              <svg
+                className="pointer-events-none absolute inset-0 h-full w-full z-20 overflow-visible"
+                aria-hidden="true"
+              >
+                <defs>
+                  <marker
+                    id="sztab-arrow-critical"
+                    markerWidth="6"
+                    markerHeight="6"
+                    refX="5"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0,0 L6,3 L0,6 Z" fill="#e11d48" />
+                  </marker>
+                  <marker
+                    id="sztab-arrow-warning"
+                    markerWidth="6"
+                    markerHeight="6"
+                    refX="5"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0,0 L6,3 L0,6 Z" fill="#f59e0b" />
+                  </marker>
+                  <marker
+                    id="sztab-arrow-synergy"
+                    markerWidth="6"
+                    markerHeight="6"
+                    refX="5"
+                    refY="3"
+                    orient="auto"
+                  >
+                    <path d="M0,0 L6,3 L0,6 Z" fill="#10b981" />
+                  </marker>
+                </defs>
+
+                {arcGeometries.map(({ edge, x1, y1, x2, y2, cx1, cy1, cx2, cy2, midX, midY }) => {
+                  const stroke = getArcStroke(edge);
+                  const isHighlighted =
+                    hoveredEdgeId === edge.id || selectedEdgeId === edge.id;
+                  const marker =
+                    edge.kind === 'synergy'
+                      ? 'url(#sztab-arrow-synergy)'
+                      : edge.severity === 'critical'
+                        ? 'url(#sztab-arrow-critical)'
+                        : 'url(#sztab-arrow-warning)';
+
+                  return (
+                    <g
+                      key={edge.id}
+                      className="pointer-events-auto cursor-pointer"
+                      onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                      onMouseLeave={() => setHoveredEdgeId(null)}
+                      onClick={() =>
+                        setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
+                      }
+                    >
+                      <path
+                        d={`M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`}
+                        fill="none"
+                        stroke="transparent"
+                        strokeWidth={12}
+                      />
+                      <circle cx={midX} cy={midY} r={11} fill="transparent" />
+                      <path
+                        className="pointer-events-none"
+                        d={`M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`}
+                        fill="none"
+                        stroke={stroke}
+                        strokeWidth={isHighlighted ? 3 : 2}
+                        strokeDasharray={edge.kind === 'interference' ? '5 4' : undefined}
+                        strokeOpacity={isHighlighted ? 0.95 : 0.72}
+                        markerEnd={marker}
+                      />
+                      <circle
+                        className="pointer-events-none"
+                        cx={midX}
+                        cy={midY}
+                        r={isHighlighted ? 6.5 : 4.5}
+                        fill={stroke}
+                        stroke="var(--bg-surface)"
+                        strokeWidth={2}
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+            )}
+
+            <div className="grid grid-cols-7 gap-3 relative z-10">
+              {weekDates.map((date, idx) => {
+                const holiday = getIrishBankHoliday(date);
+                const daySessions = weekSessions.filter((s) => s.date === date);
+                return (
+                  <div
+                    key={date}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 flex flex-col gap-2 min-h-[190px]"
+                  >
+                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5">
+                      <div>
+                        <div className="text-[11px] font-bold uppercase text-[var(--text-muted)]">
+                          {DAY_LABELS[idx]}
+                        </div>
+                        <div className="font-mono-num text-xs font-semibold text-[var(--text-primary)]">
+                          {date.slice(5)}
+                        </div>
                       </div>
-                      <div className="font-mono-num text-xs font-semibold text-[var(--text-primary)]">
-                        {date.slice(5)}
-                      </div>
+                      {holiday && (
+                        <span
+                          title={holiday.name}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                        >
+                          <Flag className="h-2.5 w-2.5" aria-hidden="true" />
+                          Bank Hol
+                        </span>
+                      )}
                     </div>
-                    {holiday && (
-                      <span
-                        title={holiday.name}
-                        className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
-                      >
-                        <Flag className="h-2.5 w-2.5" aria-hidden="true" />
-                        Bank Hol
-                      </span>
+
+                    {daySessions.length === 0 ? (
+                      <div className="flex-1 flex items-center justify-center text-[11px] text-[var(--text-muted)]">
+                        Rest / Open
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {daySessions.map((s) => {
+                          const meta = getSportMeta(s.sport);
+                          const hasCritical = visibleEdges.some(
+                            (e) =>
+                              e.severity === 'critical' &&
+                              (e.sourceSessionId === s.id || e.targetSessionId === s.id),
+                          );
+                          const isArcConnected =
+                            activeEdge &&
+                            (activeEdge.sourceSessionId === s.id ||
+                              activeEdge.targetSessionId === s.id);
+                          return (
+                            <button
+                              key={s.id}
+                              ref={setCardRef(s.id)}
+                              type="button"
+                              onClick={() => setSelectedSession(s)}
+                              className={`w-full text-left rounded-lg border p-2 transition hover:bg-[var(--bg-surface-hover)] cursor-pointer ${
+                                isArcConnected
+                                  ? 'ring-2 ring-[var(--accent-command)] border-[var(--accent-command)] bg-[var(--bg-surface)]'
+                                  : hasCritical
+                                    ? 'border-rose-500/60 bg-rose-500/5'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${meta.badgeClass}`}>
+                                  {meta.shortName}
+                                </span>
+                                <span className="rounded bg-[var(--bg-surface-muted)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]">
+                                  {originBadgeLabel(s.origin, s.orchestratedBy)}
+                                </span>
+                              </div>
+                              <div className="mt-1 text-xs font-semibold text-[var(--text-primary)] line-clamp-2">
+                                {s.title}
+                              </div>
+                              <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)] font-mono-num">
+                                <span>
+                                  {s.startTime} · {s.durationMin}m
+                                </span>
+                                {s.completed && (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" aria-label="Completed" />
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
-
-                  {daySessions.length === 0 ? (
-                    <div className="flex-1 flex items-center justify-center text-[11px] text-[var(--text-muted)]">
-                      Rest / Open
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {daySessions.map((s) => {
-                        const meta = getSportMeta(s.sport);
-                        const hasCritical = visibleEdges.some(
-                          (e) =>
-                            e.severity === 'critical' &&
-                            (e.sourceSessionId === s.id || e.targetSessionId === s.id),
-                        );
-                        return (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => setSelectedSession(s)}
-                            className={`w-full text-left rounded-lg border p-2 transition hover:bg-[var(--bg-surface-hover)] cursor-pointer ${
-                              hasCritical
-                                ? 'border-rose-500/60 bg-rose-500/5'
-                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${meta.badgeClass}`}>
-                                {meta.shortName}
-                              </span>
-                              <span className="rounded bg-[var(--bg-surface-muted)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]">
-                                {originBadgeLabel(s.origin, s.orchestratedBy)}
-                              </span>
-                            </div>
-                            <div className="mt-1 text-xs font-semibold text-[var(--text-primary)] line-clamp-2">
-                              {s.title}
-                            </div>
-                            <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)] font-mono-num">
-                              <span>
-                                {s.startTime} · {s.durationMin}m
-                              </span>
-                              {s.completed && (
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" aria-label="Completed" />
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
 
-          {/* SVG Bezier Causal Arcs Summary Strip */}
+          {activeEdge && (
+            <div className="rounded-xl border border-[var(--accent-command)]/40 bg-[var(--bg-surface-elevated)] p-3 flex items-start justify-between gap-2 text-xs">
+              <div>
+                <div className="font-bold text-[var(--text-primary)]">
+                  {activeEdge.title} ({activeEdge.hoursApart}h)
+                </div>
+                <div className="text-[var(--text-secondary)] mt-0.5">{activeEdge.explanation}</div>
+              </div>
+              {selectedEdgeId === activeEdge.id && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedEdgeId(null)}
+                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] cursor-pointer shrink-0"
+                  aria-label="Clear selected causal edge"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Cross-Sport Causal Edges List */}
           {visibleEdges.length > 0 && (
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 space-y-2">
               <div className="flex items-center justify-between">
@@ -254,63 +499,46 @@ export function UnifiedCalendar({
                   Cross-Sport Causal Arcs ({visibleEdges.length})
                 </span>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  Click any session card for full physiological breakdown
+                  Hover or click any arc on the grid to highlight connected sessions
                 </span>
               </div>
-              <svg viewBox="0 0 700 44" className="w-full h-11 overflow-visible" aria-hidden="true">
-                {visibleEdges.slice(0, 8).map((edge, idx) => {
-                  const sA = weekSessions.find((s) => s.id === edge.sourceSessionId);
-                  const sB = weekSessions.find((s) => s.id === edge.targetSessionId);
-                  if (!sA || !sB) return null;
-                  const iA = weekDates.indexOf(sA.date);
-                  const iB = weekDates.indexOf(sB.date);
-                  if (iA < 0 || iB < 0) return null;
-                  const x1 = iA * 100 + 50;
-                  const x2 = iB * 100 + 50;
-                  const midX = (x1 + x2) / 2;
-                  const arcY = 8 + (idx % 3) * 10;
-                  const stroke =
-                    edge.severity === 'critical'
-                      ? '#e11d48'
-                      : edge.kind === 'synergy'
-                        ? '#10b981'
-                        : '#f59e0b';
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {visibleEdges.map((edge) => {
+                  const isEdgeActive = activeEdge?.id === edge.id;
                   return (
-                    <path
+                    <button
                       key={edge.id}
-                      d={`M ${x1} 38 Q ${midX} ${arcY} ${x2} 38`}
-                      fill="none"
-                      stroke={stroke}
-                      strokeWidth={edge.severity === 'critical' ? 2.5 : 1.75}
-                      strokeDasharray={edge.kind === 'synergy' ? '4 3' : undefined}
-                    />
+                      type="button"
+                      onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                      onMouseLeave={() => setHoveredEdgeId(null)}
+                      onClick={() =>
+                        setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
+                      }
+                      className={`text-left flex items-start gap-2 rounded-lg border p-2 text-xs cursor-pointer transition ${
+                        isEdgeActive
+                          ? 'border-[var(--accent-command)] bg-[var(--bg-surface-hover)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                      }`}
+                    >
+                      {edge.kind === 'synergy' ? (
+                        <Sparkles className="h-3.5 w-3.5 text-emerald-500 shrink-0 mt-0.5" aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle
+                          className={`h-3.5 w-3.5 shrink-0 mt-0.5 ${
+                            edge.severity === 'critical' ? 'text-rose-500' : 'text-amber-500'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div>
+                        <div className="font-semibold text-[var(--text-primary)]">
+                          {edge.title} ({edge.hoursApart}h)
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{edge.explanation}</div>
+                      </div>
+                    </button>
                   );
                 })}
-              </svg>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {visibleEdges.map((edge) => (
-                  <div
-                    key={edge.id}
-                    className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-xs"
-                  >
-                    {edge.kind === 'synergy' ? (
-                      <Sparkles className="h-3.5 w-3.5 text-emerald-500 shrink-0 mt-0.5" aria-hidden="true" />
-                    ) : (
-                      <AlertTriangle
-                        className={`h-3.5 w-3.5 shrink-0 mt-0.5 ${
-                          edge.severity === 'critical' ? 'text-rose-500' : 'text-amber-500'
-                        }`}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <div>
-                      <div className="font-semibold text-[var(--text-primary)]">
-                        {edge.title} ({edge.hoursApart}h)
-                      </div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">{edge.explanation}</div>
-                    </div>
-                  </div>
-                ))}
               </div>
             </div>
           )}

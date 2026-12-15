@@ -291,61 +291,185 @@ function normalizeIntensity(
   return 'moderate';
 }
 
-function estimateSystemLoad(
+export function isHighDensityClimbing(
+  contextText: string,
+  category: string,
+  rpe: number,
+): boolean {
+  const combined = `${category} ${contextText}`.toLowerCase();
+  if (
+    /4x4|circuit|power.?endur|endurance|repeat|density|volume|laps|linked|comp|short.?rest|emom|cap|arc/.test(
+      combined,
+    )
+  ) {
+    return true;
+  }
+  return category.toLowerCase().includes('lead') && rpe >= 7;
+}
+
+export function estimateSystemLoad(
   sport: SportId,
   durationMin: number,
   intensity: 'low' | 'moderate' | 'high' | 'max',
   category: string,
   rawTss?: number,
+  contextText = '',
+  estimatedFingerLoad = 0,
 ): SystemLoadBreakdown {
-  const mult =
-    intensity === 'max'
-      ? 1.35
-      : intensity === 'high'
-        ? 1.15
-        : intensity === 'moderate'
-          ? 0.9
-          : 0.65;
-  const totalTss =
-    rawTss && rawTss > 0
-      ? Math.round(rawTss)
-      : Math.max(15, Math.round(durationMin * mult));
+  const catLower = category.toLowerCase();
 
   if (sport === 'biegatak') {
+    const mult =
+      intensity === 'max'
+        ? 1.5
+        : intensity === 'high'
+          ? 1.3
+          : intensity === 'moderate'
+            ? 1.05
+            : 0.85;
+    // Accept genuine Intervals.icu TSS (<= 220), otherwise compute from duration * intensity
+    const totalTss =
+      rawTss && rawTss > 0 && rawTss <= 220
+        ? Math.round(rawTss)
+        : Math.max(20, Math.round(durationMin * mult));
     return {
-      aerobic_cardio: Math.round(totalTss * 0.8),
-      muscular_eccentric: Math.round(totalTss * 0.42),
-      tendon_pulley: 6,
-      cns_metabolic: Math.round(totalTss * (intensity === 'high' ? 0.48 : 0.25)),
+      aerobic_cardio: Math.round(totalTss * 0.82),
+      muscular_eccentric: Math.round(
+        totalTss *
+          (catLower.includes('long') || intensity === 'high' || intensity === 'max'
+            ? 0.52
+            : 0.44),
+      ),
+      tendon_pulley: 4,
+      cns_metabolic: Math.round(
+        totalTss * (intensity === 'high' || intensity === 'max' ? 0.48 : 0.28),
+      ),
       totalTss,
     };
   }
+
   if (sport === 'cruxlab') {
+    const isRecovery = catLower.includes('recover') || catLower.includes('mobil');
+    const inferredRpe =
+      intensity === 'max' ? 9 : intensity === 'high' ? 8 : intensity === 'moderate' ? 6 : 4;
+    const isHighDensity = !isRecovery && isHighDensityClimbing(contextText, category, inferredRpe);
+
+    const mult = isRecovery
+      ? 0.24
+      : isHighDensity
+        ? intensity === 'max'
+          ? 1.02
+          : intensity === 'high'
+            ? 0.86
+            : intensity === 'moderate'
+              ? 0.66
+              : 0.48
+        : intensity === 'max'
+          ? 0.66
+          : intensity === 'high'
+            ? 0.54
+            : intensity === 'moderate'
+              ? 0.42
+              : 0.3;
+
+    const totalTss =
+      rawTss && rawTss > 0 && rawTss <= 150
+        ? Math.round(rawTss)
+        : Math.max(12, Math.round(durationMin * mult));
+
+    const combined = `${catLower} ${contextText.toLowerCase()}`;
     const isHighTendon =
-      category.includes('hang') ||
-      category.includes('boulder') ||
-      category.includes('limit') ||
+      combined.includes('hang') ||
+      combined.includes('boulder') ||
+      combined.includes('crimp') ||
+      combined.includes('limit') ||
       intensity === 'high' ||
       intensity === 'max';
+
+    const tendonPulley = isRecovery
+      ? 6
+      : estimatedFingerLoad > 0
+        ? Math.min(54, Math.max(12, Math.round(estimatedFingerLoad * 0.16)))
+        : isHighTendon
+          ? Math.min(48, Math.max(30, Math.round(totalTss * 0.82)))
+          : Math.min(24, Math.max(10, Math.round(totalTss * 0.42)));
+
     return {
-      aerobic_cardio: Math.round(totalTss * 0.22),
-      muscular_eccentric: Math.round(totalTss * 0.35),
-      tendon_pulley: isHighTendon ? Math.max(36, Math.round(totalTss * 0.72)) : 22,
-      cns_metabolic: Math.round(totalTss * 0.45),
+      aerobic_cardio: isRecovery
+        ? Math.round(totalTss * 0.15)
+        : Math.round(totalTss * (isHighDensity ? 0.44 : 0.16)),
+      muscular_eccentric: isRecovery
+        ? Math.round(totalTss * 0.15)
+        : Math.round(totalTss * (isHighDensity ? 0.4 : 0.26)),
+      tendon_pulley: tendonPulley,
+      cns_metabolic: isRecovery
+        ? Math.round(totalTss * 0.12)
+        : Math.round(
+            totalTss *
+              (isHighDensity
+                ? 0.48
+                : intensity === 'high' || intensity === 'max'
+                  ? 0.4
+                  : 0.24),
+          ),
       totalTss,
     };
   }
+
+  // Fieldwork (strength — steady & predictable)
+  const mult =
+    intensity === 'max'
+      ? 1.02
+      : intensity === 'high'
+        ? 0.88
+        : intensity === 'moderate'
+          ? 0.72
+          : 0.55;
+  const totalTss =
+    rawTss && rawTss > 0 && rawTss <= 160
+      ? Math.round(rawTss)
+      : Math.max(15, Math.round(durationMin * mult));
   const isLower =
-    category.includes('lower') ||
-    category.includes('run') ||
-    category.includes('leg');
+    catLower.includes('lower') ||
+    catLower.includes('run') ||
+    catLower.includes('leg');
   return {
-    aerobic_cardio: Math.round(totalTss * 0.24),
-    muscular_eccentric: isLower ? Math.max(36, Math.round(totalTss * 0.65)) : Math.round(totalTss * 0.42),
-    tendon_pulley: category.includes('finger') ? 32 : 12,
-    cns_metabolic: Math.round(totalTss * 0.45),
+    aerobic_cardio: Math.round(totalTss * 0.22),
+    muscular_eccentric: Math.round(totalTss * (isLower ? 0.68 : 0.48)),
+    tendon_pulley: catLower.includes('finger') ? 26 : 8,
+    cns_metabolic: Math.round(totalTss * 0.4),
     totalTss,
   };
+}
+
+function normalizeLogLoadToTss(
+  sourceApp: SportId,
+  durationMin: number,
+  rpe: number | undefined,
+  rawLoadScore: number | undefined,
+  modality: string,
+  summary = '',
+): number {
+  const intensity = normalizeIntensity(modality, rpe ?? 6);
+  const calibrated = estimateSystemLoad(
+    sourceApp,
+    durationMin,
+    intensity,
+    modality,
+    undefined,
+    summary,
+  ).totalTss;
+
+  if (typeof rawLoadScore === 'number' && rawLoadScore > 0) {
+    // Preserve genuine Intervals.icu TSS on BiegaTak runs; ignore raw sRPE (>180 for <=90m or >220)
+    if (sourceApp === 'biegatak' && rawLoadScore <= 220) {
+      return Math.round(rawLoadScore);
+    }
+    if (sourceApp !== 'biegatak' && rawLoadScore <= 110) {
+      return Math.round(rawLoadScore);
+    }
+  }
+  return calibrated;
 }
 
 function resolveOrigin(raw: Record<string, unknown>): SessionOrigin {
@@ -609,18 +733,17 @@ function parseCruxlabState(
       const rpe = num(raw.targetRpe ?? raw.rpe, 6);
       const category = str(raw.discipline || raw.category || raw.type || raw.focus, 'bouldering');
       const intensity = normalizeIntensity(raw.intensity, rpe);
-      const estSrpe = num(raw.estimatedSrpe, 0);
       const estFinger = num(raw.estimatedFingerLoad, 0);
+      const contextText = `${str(raw.title || raw.name)} ${str(raw.focus)} ${str(raw.rationale || meta.rationale)}`;
       const systemLoad = estimateSystemLoad(
         'cruxlab',
         durationMin,
         intensity,
         category,
-        estSrpe > 0 ? estSrpe : undefined,
+        undefined,
+        contextText,
+        estFinger,
       );
-      if (estFinger > 0) {
-        systemLoad.tendon_pulley = Math.round(estFinger);
-      }
 
       const exercises = Array.isArray(raw.exercises)
         ? raw.exercises.map((e) => (typeof e === 'string' ? e : str((e as Record<string, unknown>)?.name)))
@@ -680,20 +803,33 @@ function parseCruxlabState(
         num(log.durationMin ?? log.durationMinutes ?? log.duration, 60),
       );
       const rpe = log.rpe !== undefined ? num(log.rpe) : undefined;
+      const modality = str(log.modality || log.discipline || log.type || log.category, 'climbing');
+      const summary = str(log.summary || log.notes || log.title);
+      const rawFinger =
+        log.fingerLoad !== undefined || log.fingerLoadIndex !== undefined
+          ? num(log.fingerLoad ?? log.fingerLoadIndex)
+          : undefined;
       logsOut.push({
         id: str(log.id, `cruxlab-log-${localDate}-${idx}`),
         sourceApp: 'cruxlab',
         occurredAt: str(log.occurredAt || log.loggedAt || log.createdAt, `${localDate}T18:30:00Z`),
         localDate,
         durationMin,
-        modality: str(log.modality || log.discipline || log.type || log.category, 'climbing'),
+        modality,
         rpe,
-        loadScore: num(log.loadScore ?? log.srpe, Math.round(durationMin * ((rpe ?? 6) / 6))),
+        loadScore: normalizeLogLoadToTss(
+          'cruxlab',
+          durationMin,
+          rpe,
+          log.loadScore !== undefined ? num(log.loadScore) : undefined,
+          modality,
+          summary,
+        ),
         fingerLoad:
-          log.fingerLoad !== undefined || log.fingerLoadIndex !== undefined
-            ? num(log.fingerLoad ?? log.fingerLoadIndex)
+          rawFinger !== undefined
+            ? Math.min(54, Math.max(10, Math.round(rawFinger > 60 ? rawFinger * 0.16 : rawFinger)))
             : undefined,
-        summary: str(log.summary || log.notes || log.title) || undefined,
+        summary: summary || undefined,
         plannedDate: normalizeIsoDate(log.plannedDate) ?? undefined,
         completionSource: str(log.completionSource) || undefined,
       });
@@ -885,18 +1021,27 @@ function parseFieldworkState(
         ),
       );
       const rpe = log.rpe !== undefined ? num(log.rpe) : undefined;
+      const modality = str(log.modality || log.planId || log.type, 'strength');
+      const summary = str(log.summary || log.notes || log.title);
       logsOut.push({
         id: str(log.id, `fieldwork-log-${localDate}-${idx}`),
         sourceApp: 'fieldwork',
         occurredAt: str(log.occurredAt || log.createdAt, `${localDate}T18:00:00Z`),
         localDate,
         durationMin,
-        modality: str(log.modality || log.planId || log.type, 'strength'),
+        modality,
         rpe,
-        loadScore: num(log.loadScore, Math.round(durationMin * ((rpe ?? 6) / 6))),
+        loadScore: normalizeLogLoadToTss(
+          'fieldwork',
+          durationMin,
+          rpe,
+          log.loadScore !== undefined ? num(log.loadScore) : undefined,
+          modality,
+          summary,
+        ),
         lowerBodyLoad: log.lowerBodyLoad !== undefined ? num(log.lowerBodyLoad) : undefined,
         upperBodyLoad: log.upperBodyLoad !== undefined ? num(log.upperBodyLoad) : undefined,
-        summary: str(log.summary || log.notes || log.title) || undefined,
+        summary: summary || undefined,
       });
     });
   }
@@ -942,19 +1087,40 @@ function parseCoachLoadEvents(rawEvents: unknown[]): CompletedWorkoutLog[] {
         ? raw.metadata
         : {};
 
+    const durationMin = Math.max(10, num(raw.duration_min ?? raw.durationMin, 45));
+    const rpe = raw.rpe !== undefined && raw.rpe !== null ? num(raw.rpe) : undefined;
+    const summary = str(raw.summary);
+    const rawLoadScore =
+      raw.load_score !== undefined && raw.load_score !== null
+        ? num(raw.load_score)
+        : raw.loadScore !== undefined && raw.loadScore !== null
+          ? num(raw.loadScore)
+          : undefined;
+    const rawFinger = raw.finger_load !== undefined ? num(raw.finger_load) : undefined;
+
     logs.push({
       id: str(raw.id, `load-${sourceApp}-${localDate}-${logs.length}`),
       sourceApp,
       externalEventId: str(raw.external_event_id ?? raw.externalEventId) || undefined,
       occurredAt: str(raw.occurred_at ?? raw.occurredAt, `${localDate}T12:00:00Z`),
       localDate,
-      durationMin: Math.max(10, num(raw.duration_min ?? raw.durationMin, 45)),
+      durationMin,
       modality,
-      rpe: raw.rpe !== undefined && raw.rpe !== null ? num(raw.rpe) : undefined,
-      loadScore: num(raw.load_score ?? raw.loadScore, 45),
+      rpe,
+      loadScore: normalizeLogLoadToTss(
+        sourceApp,
+        durationMin,
+        rpe,
+        rawLoadScore,
+        modality,
+        summary,
+      ),
       lowerBodyLoad: raw.lower_body_load !== undefined ? num(raw.lower_body_load) : undefined,
       upperBodyLoad: raw.upper_body_load !== undefined ? num(raw.upper_body_load) : undefined,
-      fingerLoad: raw.finger_load !== undefined ? num(raw.finger_load) : undefined,
+      fingerLoad:
+        rawFinger !== undefined
+          ? Math.min(54, Math.max(8, Math.round(rawFinger > 60 ? rawFinger * 0.16 : rawFinger)))
+          : undefined,
       cardioLoad: raw.cardio_load !== undefined ? num(raw.cardio_load) : undefined,
       distanceKm: raw.distance_km !== undefined && raw.distance_km !== null ? num(raw.distance_km) : undefined,
       elevationGainM:
@@ -962,7 +1128,7 @@ function parseCoachLoadEvents(rawEvents: unknown[]): CompletedWorkoutLog[] {
           ? num(raw.elevation_gain_m)
           : undefined,
       soreness: isRecord(raw.soreness_json) ? (raw.soreness_json as Record<string, number>) : undefined,
-      summary: str(raw.summary) || undefined,
+      summary: summary || undefined,
       plannedDate: normalizeIsoDate(meta.plannedDate) ?? undefined,
       completionSource: str(meta.completionSource) || undefined,
     });
@@ -1093,11 +1259,11 @@ export function createDemoSnapshot(
       intensity: 'moderate',
       rpe: 6,
       systemLoad: {
-        aerobic_cardio: 16,
-        muscular_eccentric: 20,
-        tendon_pulley: 28,
-        cns_metabolic: 24,
-        totalTss: 52,
+        aerobic_cardio: 8,
+        muscular_eccentric: 10,
+        tendon_pulley: 22,
+        cns_metabolic: 10,
+        totalTss: 28,
       },
       rationale: 'Monday evening movement maintenance spaced cleanly before Tuesday threshold.',
       priorityTier: 'maintenance',
@@ -1221,11 +1387,11 @@ export function createDemoSnapshot(
       intensity: 'high',
       rpe: 7,
       systemLoad: {
-        aerobic_cardio: 12,
-        muscular_eccentric: 22,
-        tendon_pulley: 44,
-        cns_metabolic: 32,
-        totalTss: 60,
+        aerobic_cardio: 6,
+        muscular_eccentric: 10,
+        tendon_pulley: 40,
+        cns_metabolic: 16,
+        totalTss: 38,
       },
       rationale: 'High-tendon climbing stimulus spaced >48h after Monday session.',
       priorityTier: 'maintenance',
