@@ -8,6 +8,7 @@ import {
   Eye,
   FileBarChart2,
   Home,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   RefreshCw,
@@ -314,6 +315,16 @@ export default function App() {
                     )}
                     <span className="hidden sm:inline">Refresh Live Data</span>
                   </button>
+                  <a
+                    href="/#mcp-keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    title="Manage MCP access keys on PAWEL-DOS"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">MCP Keys</span>
+                  </a>
                   <button
                     type="button"
                     onClick={() => void sztabActions.signOut()}
